@@ -152,9 +152,9 @@ class UpstreamClient:
 
             try:
                 async for line in response.aiter_lines():
-                    if not line or not line.startswith("data: "):
+                    if not line or not line.startswith("data:"):
                         continue
-                    data = line[6:]
+                    data = line[5:].strip()
                     if data == "[DONE]":
                         break
                     try:
@@ -250,9 +250,9 @@ class UpstreamClient:
 
             try:
                 async for line in response.aiter_lines():
-                    if not line or not line.startswith("data: "):
+                    if not line or not line.startswith("data:"):
                         continue
-                    data = line[6:]
+                    data = line[5:].strip()
                     if data == "[DONE]":
                         break
                     try:
