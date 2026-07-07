@@ -30,3 +30,11 @@ openfusion.yaml
 # Frontend
 web/node_modules/
 web/dist/
+
+# Agent / workflow tool state
+.omc/
+.spec-workflow/
+
+# Runtime artifacts
+*.log
+last_resp.json

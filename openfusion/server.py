@@ -6,12 +6,14 @@ import asyncio
 import contextlib
 import hmac
 import json
+import os
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import logging
 from fastapi import Depends, FastAPI, Header, Request
 from fastapi.responses import (
     JSONResponse,
@@ -32,6 +34,7 @@ from openfusion.config import (
     PassThroughConfig,
     ResponseCacheConfig,
     RouteModel,
+    Strategy,
     load_config,
 )
 from openfusion.cost import CostPolicy, RequestPhase
@@ -92,7 +95,23 @@ def _active_config_payload(cfg: OpenFusionConfig, runtime_key: str | None) -> di
         "api_key_set": bool(runtime_key),
         "presets": _preset_summary(),
         "fusion_model": cfg.fusion_model_name,
+        "fusion_display_name": cfg.fusion_display_name,
     }
+
+
+def _messages_contain_tool_history(body: dict[str, Any]) -> bool:
+    """True when the conversation history already has assistant tool_calls
+    or a tool-result message — i.e. this is a follow-up turn that should
+    bypass MoA and pass through to a single model."""
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return False
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        if message.get("tool_calls") or message.get("role") == "tool":
+            return True
+    return False
 
 
 def _requires_pass_through_tools(body: dict[str, Any]) -> bool:
@@ -183,6 +202,19 @@ def create_app(
     if app_config is None and config_resolver is None:
         app_config = load_config()
     upstream_client = UpstreamClient()
+    # Honor OPENFUSION_LOG_LEVEL for the app's own loggers too, not just uvicorn's.
+    # uvicorn's log_config only attaches handlers to `uvicorn*` loggers, so without
+    # an explicit handler on `openfusion` (or root), INFO records propagate to a
+    # logger with no handler and Python's lastResort handler drops them below
+    # WARNING. We set the level AND add a stderr handler so structured app logs
+    # (L1/L2 ok, summaries, upstream_request) actually surface.
+    _level = getattr(logging, os.environ.get("OPENFUSION_LOG_LEVEL", "info").upper(), logging.INFO)
+    _openfusion_logger = logging.getLogger("openfusion")
+    _openfusion_logger.setLevel(_level)
+    for _child_name in ("openfusion.panel", "openfusion.upstream"):
+        logging.getLogger(_child_name).setLevel(_level)
+    if not any(isinstance(h, logging.StreamHandler) for h in _openfusion_logger.handlers):
+        _openfusion_logger.addHandler(logging.StreamHandler())
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -281,6 +313,14 @@ def create_app(
         models = [
             {
                 "id": cfg.fusion_model_name,
+                "name": cfg.fusion_display_name,
+                "object": "model",
+                "created": 0,
+                "owned_by": "openfusion",
+            },
+            {
+                "id": "OpenFusion 1M MoA",
+                "name": "OpenFusion 1M MoA",
                 "object": "model",
                 "created": 0,
                 "owned_by": "openfusion",
@@ -295,16 +335,55 @@ def create_app(
                 "owned_by": "pass-through",
             }
         )
+        # Every model referenced by `panel`, `layer1_panel`, `layer2_panel`,
+        # the judge, the compressor, and `pass_through` is reachable through
+        # the openfusion URL by addressing it directly. Surface all of them
+        # so clients that call `/v1/models` can see what they can route to.
+        seen: set[str] = {pass_through.model, cfg.fusion_model_name, "OpenFusion 1M MoA"}
         for member in cfg.panel:
-            if member.model != pass_through.model:
-                models.append(
-                    {
-                        "id": member.model,
-                        "object": "model",
-                        "created": 0,
-                        "owned_by": "panel",
-                    }
-                )
+            if member.model in seen:
+                continue
+            seen.add(member.model)
+            models.append(
+                {"id": member.model, "object": "model", "created": 0, "owned_by": "panel"}
+            )
+        for member in cfg.layer1_panel:
+            if member.model in seen:
+                continue
+            seen.add(member.model)
+            models.append(
+                {"id": member.model, "object": "model", "created": 0, "owned_by": "moa-layer1"}
+            )
+        for member in cfg.layer2_panel:
+            if member.model in seen:
+                continue
+            seen.add(member.model)
+            models.append(
+                {"id": member.model, "object": "model", "created": 0, "owned_by": "moa-layer2"}
+            )
+        if cfg.judge is not None and cfg.judge.model not in seen:
+            seen.add(cfg.judge.model)
+            models.append(
+                {"id": cfg.judge.model, "object": "model", "created": 0, "owned_by": "judge"}
+            )
+
+        if cfg.compressor is not None and cfg.compressor.model not in seen:
+            seen.add(cfg.compressor.model)
+            models.append(
+                {
+                    "id": cfg.compressor.model,
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": "compressor",
+                }
+            )
+        for member in cfg.extra_pass_through:
+            if member.model in seen:
+                continue
+            seen.add(member.model)
+            models.append(
+                {"id": member.model, "object": "model", "created": 0, "owned_by": "pass-through"}
+            )
         return {"object": "list", "data": models}
 
     @app.post("/v1/chat/completions")
@@ -324,6 +403,10 @@ def create_app(
             body = await request.json()
             if not isinstance(body, dict):
                 raise InvalidRequestError("Request body must be a JSON object")
+            extra_body = os.environ.get("OPENFUSION_EXTRA_BODY")
+            if extra_body:
+                with contextlib.suppress(json.JSONDecodeError):
+                    body.update(json.loads(extra_body))
 
             model = body.get("model")
             if not isinstance(model, str) or not model:
@@ -351,11 +434,32 @@ def create_app(
             policy.validate_max_tokens(body)
             stream = bool(body.get("stream", False))
 
-            wants_fusion = model == cfg.fusion_model_name and not _requires_pass_through_tools(
-                body
-            )
+            wants_fusion = model in (cfg.fusion_model_name, "openfusion", "OpenFusion SingleLayer MoA", "OpenFusion 1M MoA")
+            if wants_fusion:
+                # If "OpenFusion 1M MoA" is requested, override strategy to TWO_LAYER
+                # and align model/display names.
+                if model == "OpenFusion 1M MoA":
+                    cfg = cfg.model_copy(update={
+                        "strategy": Strategy.TWO_LAYER,
+                        "fusion_model_name": "OpenFusion 1M MoA",
+                        "fusion_display_name": "OpenFusion 1M MoA",
+                    })
+                else:
+                    cfg = cfg.model_copy(update={"fusion_model_name": model})
             routed: PassThroughConfig | None = None
-            if wants_fusion and cfg.router.enabled:
+            # Follow-up turn detection: if the conversation history already
+            # contains assistant tool_calls or tool results, the client is
+            # looping back with a tool result. Running MoA again would make
+            # the judge see the tool result and re-emit another tool call,
+            # so pass through to a single model for the synthesis turn.
+            # NOTE: the bare `tools` field on the *initial* request still
+            # goes through fusion — the judge must see it to synthesize
+            # the first tool call. Only the message-history markers
+            # (`tool_calls` on an assistant message, or `role: "tool"`)
+            # trigger the bypass.
+            if wants_fusion and _messages_contain_tool_history(body):
+                wants_fusion = False
+            elif wants_fusion and cfg.router.enabled:
                 decision, route_model = await route_request(body, cfg.router, client)
                 if decision == RouteDecision.SOLO:
                     wants_fusion = False
@@ -466,19 +570,41 @@ async def _pass_through(
     override: PassThroughConfig | None = None,
 ) -> Any:
     pass_through = override or config.resolved_pass_through()
-    requested = body.get("model")
+    requested_model = body.get("model")
+
+    member: PanelMember | None = None
     if override is not None:
-        chosen = override.model
-    elif isinstance(requested, str) and requested != config.fusion_model_name:
-        chosen = requested  # a direct pass-through of a named model
-    else:
-        chosen = pass_through.model  # router/solo: use the configured single model
-    member = PanelMember(
-        base_url=pass_through.base_url,
-        api_key=pass_through.api_key,
-        model=chosen,
-        label="pass-through",
-    )
+        # Router selected a specific route: build a member from it.
+        member = PanelMember(
+            base_url=override.base_url,
+            api_key=override.api_key,
+            model=override.model,
+            label="pass-through",
+        )
+    elif isinstance(requested_model, str) and requested_model not in (
+        config.fusion_model_name,
+        "openfusion",
+        "OpenFusion SingleLayer MoA",
+        "OpenFusion 1M MoA",
+    ):
+        # Direct address by model id. Prefer the explicit per-member config
+        # (base_url, api_key, auth_type, extra_body) over the generic
+        # pass_through so each panel member — including MoA
+        # layer1_panel/layer2_panel members, the judge, and the compressor —
+        # is reachable through the single openfusion URL.
+        member = config.pass_through_members().get(requested_model)
+
+    if member is None:
+        # Fallback: router/solo branch, or any unrecognized model name. Use
+        # the configured single-model pass-through.
+        chosen = pass_through.model
+        member = PanelMember(
+            base_url=pass_through.base_url,
+            api_key=pass_through.api_key,
+            model=chosen,
+            label="pass-through",
+        )
+    chosen = member.model
 
     payload = {**body, "model": chosen}
     result = await client.chat_completion(

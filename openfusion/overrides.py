@@ -103,9 +103,16 @@ def apply_overrides(config: OpenFusionConfig, override: dict[str, Any]) -> OpenF
 
 
 def is_missing_api_key(config: OpenFusionConfig) -> bool:
-    """True when a present upstream member has no API key configured."""
-    if any(not member.api_key for member in config.panel):
-        return True
+    """True when no valid upstream API key exists (i.e. all configured panel
+    members are missing keys, or the judge/pass-through is missing a key)."""
+    if config.strategy == Strategy.TWO_LAYER:
+        if config.layer1_panel and all(not m.api_key for m in config.layer1_panel):
+            return True
+        if config.layer2_panel and all(not m.api_key for m in config.layer2_panel):
+            return True
+    else:
+        if config.panel and all(not member.api_key for member in config.panel):
+            return True
     if config.judge is not None and not config.judge.api_key:
         return True
     return config.pass_through is not None and not config.pass_through.api_key
@@ -119,6 +126,12 @@ def fill_missing_keys(config: OpenFusionConfig, api_key: str | None) -> OpenFusi
     for member in new.panel:
         if not member.api_key:
             member.api_key = api_key
+    for member in new.layer1_panel:
+        if not member.api_key:
+            member.api_key = api_key
+    for member in new.layer2_panel:
+        if not member.api_key:
+            member.api_key = api_key
     if new.judge is not None and not new.judge.api_key:
         new.judge.api_key = api_key
     if new.pass_through is not None and not new.pass_through.api_key:
@@ -130,6 +143,10 @@ def set_all_keys(config: OpenFusionConfig, api_key: str) -> OpenFusionConfig:
     """Force every upstream API key to ``api_key`` (used to replace a bad key)."""
     new = config.model_copy(deep=True)
     for member in new.panel:
+        member.api_key = api_key
+    for member in new.layer1_panel:
+        member.api_key = api_key
+    for member in new.layer2_panel:
         member.api_key = api_key
     if new.judge is not None:
         new.judge.api_key = api_key

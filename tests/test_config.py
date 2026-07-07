@@ -143,3 +143,27 @@ def test_resolved_pass_through_from_panel() -> None:
     )
     resolved = config.resolved_pass_through()
     assert resolved.model == "solo"
+
+
+def test_actual_openfusion_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    required_vars = [
+        "BYTEPLUS_API_KEY",
+        "MINIMAX_API_KEY",
+        "GEMINI_API_KEY",
+        "ZAI_API_KEY",
+        "NVIDIA_API_KEY",
+        "AGNES_API_KEY",
+        "MISTRAL_API_KEY",
+        "ANTIGRAVITY_CREDENTIALS",
+        "CLAUDE_ACCESS_TOKEN",
+    ]
+    for var in required_vars:
+        monkeypatch.setenv(var, "mock-secret-key-value")
+
+    config = load_config(Path("openfusion.yaml"))
+    assert config.strategy == Strategy.PANEL
+    assert len(config.panel) == 10
+    labels = [m.label for m in config.panel]
+    assert "codex" not in labels
+    assert config.judge is not None
+    assert config.judge.model == "glm-5.2"

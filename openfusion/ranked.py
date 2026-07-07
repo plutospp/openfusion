@@ -76,7 +76,7 @@ async def pick_best(
     if not isinstance(messages, list):
         raise UpstreamError("Request messages must be a list")
 
-    judge_member = judge.model_copy(update={"label": "ranker"})
+    judge_member = judge.as_member(label="ranker")
     body = copy.deepcopy(request_body)
     body["messages"] = build_ranking_messages(messages, panel)
     body.pop("model", None)

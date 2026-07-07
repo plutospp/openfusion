@@ -12,7 +12,7 @@ from typing import Any
 from openfusion.config import OpenFusionConfig
 from openfusion.panel import PanelResult, expand_panel_members, gather_panel
 from openfusion.ranked import pick_best
-from openfusion.synthesize import ANALYSIS_SENTINEL, synthesize
+from openfusion.synthesize import ANALYSIS_SENTINEL, extract_tool_calls, synthesize
 from openfusion.upstream import UpstreamClient
 from openfusion.vote import majority_vote
 
@@ -321,6 +321,38 @@ async def synthesize_and_stream(
             ),
         )
 
+    def _tool_calls_chunk(tool_calls: list[dict[str, Any]]) -> str:
+        nonlocal role_sent
+        chunk_delta: dict[str, Any] = {"tool_calls": tool_calls}
+        if not role_sent:
+            chunk_delta["role"] = "assistant"
+            role_sent = True
+        # NOTE: keep finish_reason None here. OpenAI-compatible clients (e.g.
+        # omp) may stop accumulating tool_calls as soon as they see a
+        # non-null finish_reason on the same chunk. The terminal chunk below
+        # (with delta={}, finish_reason="tool_calls") is the one that
+        # signals the end of the stream.
+        return _sse_line(
+            None,
+            json.dumps(
+                _chunk(
+                    chunk_id=chunk_id,
+                    created=created,
+                    model=model,
+                    delta=chunk_delta,
+                    finish_reason=None,
+                )
+            ),
+        )
+
+    # Buffer the judge stream so <tool_call> JSON is not leaked as plain text to
+    # the client. We must post-process the *complete* judge output to extract
+    # <tool_call> blocks and emit them as OpenAI `delta.tool_calls` chunks with
+    # the right index/id/type/function shape — otherwise OpenAI-compatible
+    # clients (incl. omp -p) will treat the tag text as content and never
+    # execute the tool. Token-level streaming is sacrificed for tool-calling
+    # correctness.
+    buffered: list[str] = []
     try:
         async for delta, usage, reason in synthesize(
             request_body,
@@ -333,10 +365,17 @@ async def synthesize_and_stream(
                 finish_reason = reason
             if usage:
                 judge_usage = usage
-            content = splitter.feed(delta) if splitter else delta
-            if not content and not reason:
-                continue
-            yield _content_chunk(content, reason)
+            if delta:
+                if splitter:
+                    # Append whatever the splitter emits as the answer text so
+                    # tool-call extraction sees the full judge output. Drop
+                    # any post-sentinel text (collected into splitter.analysis
+                    # via feed()).
+                    chunk = splitter.feed(delta)
+                    if chunk:
+                        buffered.append(chunk)
+                else:
+                    buffered.append(delta)
     except Exception as exc:  # noqa: BLE001 - stream error chunk after 200
         error_payload = {
             "error": {
@@ -349,10 +388,49 @@ async def synthesize_and_stream(
         yield _sse_line(None, "[DONE]")
         return
 
+    # IMPORTANT: when the splitter is active, flush() releases the trailing
+    # sentinel-length tail (up to len(ANALYSIS_SENTINEL)-1 chars) that feed()
+    # held back so the sentinel could be detected across chunk boundaries.
+    # Without this, a </tool_call> tag at the very end of the judge output can
+    # be truncated and tool_call extraction fails.
     if splitter:
         tail = splitter.flush()
         if tail:
-            yield _content_chunk(tail, None)
+            buffered.append(tail)
+
+    raw_content = "".join(buffered)
+    clean_content, extracted_tcs = _extract_and_strip_tool_calls(raw_content)
+
+    if extracted_tcs:
+        # Re-key tool_calls with sequential index values (OpenAI's streaming
+        # schema requires index 0..N-1).
+        tool_call_chunks: list[dict[str, Any]] = []
+        for i, tc in enumerate(extracted_tcs):
+            tc_index = tc.get("index", i)
+            tool_call_chunks.append(
+                {
+                    "index": tc_index,
+                    "id": tc.get("id", f"call_{uuid.uuid4().hex[:24]}"),
+                    "type": "function",
+                    "function": {
+                        "name": tc.get("function", {}).get("name", ""),
+                        "arguments": tc.get("function", {}).get("arguments", "{}"),
+                    },
+                }
+            )
+        yield _tool_calls_chunk(tool_call_chunks)
+        # IMPORTANT: do NOT ship the judge's preamble ("I'll read the file…")
+        # as a content delta. Clients (incl. omp -p) treat the first turn's
+        # text as the final assistant answer and never reach the post-tool
+        # synthesis turn. The proper user-visible response comes from the
+        # FOLLOW-UP assistant turn after the tool result is appended to the
+        # conversation.
+        finish_reason = "tool_calls"
+    else:
+        if clean_content:
+            yield _content_chunk(clean_content, None)
+        if not finish_reason:
+            finish_reason = "stop"
 
     terminal = _chunk(
         chunk_id=chunk_id,
@@ -506,6 +584,16 @@ async def buffer_vote(
     return response
 
 
+def _extract_and_strip_tool_calls(content: str) -> tuple[str, list[dict[str, Any]] | None]:
+    """Extract <tool_call> JSON from judge output; return (clean_content, tool_calls)."""
+    tc = extract_tool_calls(content)
+    if tc:
+        import re
+        clean = re.sub(r'<tool_call>.*?</tool_call>\s*', '', content, flags=re.DOTALL).strip()
+        return clean, tc
+    return content, None
+
+
 async def buffer_synthesis(
     request_body: dict[str, Any],
     config: OpenFusionConfig,
@@ -535,6 +623,12 @@ async def buffer_synthesis(
         content_parts.append(splitter.flush())
 
     usage_payload = _build_usage_payload(panel, judge_usage)
+    raw_content = "".join(content_parts)
+    clean_content, tool_calls = _extract_and_strip_tool_calls(raw_content)
+    message: dict[str, Any] = {"role": "assistant", "content": clean_content}
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+        finish_reason = "tool_calls"
     response: dict[str, Any] = {
         "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
         "object": "chat.completion",
@@ -543,7 +637,7 @@ async def buffer_synthesis(
         "choices": [
             {
                 "index": 0,
-                "message": {"role": "assistant", "content": "".join(content_parts)},
+                "message": message,
                 "finish_reason": finish_reason,
             }
         ],

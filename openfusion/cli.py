@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import contextlib
 import getpass
+import json
 import os
 import sys
 from pathlib import Path
@@ -42,7 +43,7 @@ def _summarize_config(config: OpenFusionConfig, host: str, port: int) -> str:
     )
     tools = "web search+fetch" if config.tools.web_search else "off"
     lines = [
-        "openfusion is starting",
+        f"{config.fusion_display_name} is starting",
         f"  recipe:   {recipe}  (aggregator={config.aggregator.value})",
         f"  panel:    {panel}",
         f"  judge:    {judge}",
@@ -130,6 +131,10 @@ async def _run_ask(prompt: str, config: OpenFusionConfig) -> None:
 
     client = UpstreamClient()
     body = {"messages": [{"role": "user", "content": prompt}]}
+    extra_body = os.environ.get("OPENFUSION_EXTRA_BODY")
+    if extra_body:
+        with contextlib.suppress(json.JSONDecodeError):
+            body.update(json.loads(extra_body))
     try:
         print("· querying panel…", file=sys.stderr)
         panel = await gather_panel(body, config, client)
@@ -324,7 +329,7 @@ def run_chat(config_path: str | None, max_tokens: int | None) -> None:
     base_config = config
     console.print(
         Panel(
-            f"[bold]openfusion[/bold] — chat with a model panel\n{_models_markup(config)}\n"
+            f"[bold]{config.fusion_display_name}[/bold] — chat with a model panel\n{_models_markup(config)}\n"
             "[dim]/help for commands · Ctrl-D to exit[/dim]",
             border_style="magenta",
             expand=False,

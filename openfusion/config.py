@@ -20,6 +20,7 @@ class Strategy(StrEnum):
     PANEL = "panel"
     SELF_FUSION = "self_fusion"
     DEBATE = "debate"
+    TWO_LAYER = "two_layer"
 
 
 class RouterMode(StrEnum):
@@ -76,11 +77,47 @@ class Aggregator(StrEnum):
     RANKED = "ranked"  # the judge picks the single best answer (no synthesis)
 
 
+class JudgeTransport(StrEnum):
+    CHAT_COMPLETIONS = "chat_completions"
+    ANTHROPIC = "anthropic"
+    ANTIGRAVITY = "antigravity"
+    OPENAI_CODEX_RESPONSES = "openai_codex_responses"
+
+
+class AuthType(StrEnum):
+    API_KEY = "api_key"
+    ANTHROPIC_OAUTH = "anthropic_oauth"
+    ANTIGRAVITY_OAUTH = "antigravity_oauth"
+    OPENAI_CODEX_OAUTH = "openai_codex_oauth"
+
+class AnthropicAuthConfig(BaseModel):
+    access_token: str | None = None
+    refresh_token: str | None = None
+
+
+class AntigravityAuthConfig(BaseModel):
+    access_token: str | None = None
+    refresh_token: str | None = None
+    project_id: str | None = None
+
+
 class PanelMember(BaseModel):
     base_url: str
     api_key: str
     model: str
     label: str | None = None
+    extra_body: dict[str, Any] | None = None
+    auth_type: AuthType = Field(default=AuthType.API_KEY)
+    anthropic: AnthropicAuthConfig | None = None
+    antigravity: AntigravityAuthConfig | None = None
+    layer: int = Field(default=1, ge=1, le=10)
+    # Per-member input context budget in tokens. Drives how the L2 packet
+    # (user task + L1 expert answers) is compacted before being sent to this
+    # model. When None, falls back to _DEFAULT_MODEL_CONTEXT_TOKENS based on
+    # the model name. Set explicitly in openfusion.yaml to override the default
+    # for small-context models (e.g. 8k legacy) or to declare the true limit
+    # for models the lookup table doesn't know about.
+    max_input_tokens: int | None = Field(default=None, ge=1)
 
     @field_validator("base_url")
     @classmethod
@@ -93,11 +130,65 @@ class JudgeConfig(BaseModel):
     api_key: str
     model: str
     max_panel_tokens: int = Field(default=120_000, ge=1)
+    transport: JudgeTransport = Field(default=JudgeTransport.CHAT_COMPLETIONS)
+
+    @field_validator("transport", mode="before")
+    @classmethod
+    def normalize_transport(cls, value: Any) -> JudgeTransport:
+        if isinstance(value, JudgeTransport):
+            return value
+        if isinstance(value, str):
+            normalized = value.strip().lower().replace("-", "_")
+            try:
+                return JudgeTransport(normalized)
+            except ValueError as exc:
+                raise ValueError(f"invalid judge transport: {value}") from exc
+        raise ValueError("transport must be a string or JudgeTransport")
 
     @field_validator("base_url")
     @classmethod
     def strip_trailing_slash(cls, value: str) -> str:
         return value.rstrip("/")
+
+    _JUDGE_AUTH_MAP: dict[str, str] = {
+        JudgeTransport.CHAT_COMPLETIONS: AuthType.API_KEY,
+        JudgeTransport.ANTHROPIC: AuthType.ANTHROPIC_OAUTH,
+        JudgeTransport.ANTIGRAVITY: AuthType.ANTIGRAVITY_OAUTH,
+        JudgeTransport.OPENAI_CODEX_RESPONSES: AuthType.OPENAI_CODEX_OAUTH,
+    }
+
+    def as_member(self, label: str = "judge") -> PanelMember:
+        """Create a PanelMember from this judge config with auth_type from transport."""
+        return PanelMember(
+            base_url=self.base_url,
+            api_key=self.api_key,
+            model=self.model,
+            label=label,
+            auth_type=self._JUDGE_AUTH_MAP.get(self.transport, AuthType.API_KEY),
+        )
+
+
+class CompressorConfig(BaseModel):
+    """Optional LLM-based user-message compressor for the two-layer (1M MoA) flow.
+
+    When configured and the user message overflows the smallest L2 budget, a
+    single shared compressor call summarizes the user task to fit. Result is
+    shared across all L2 members. When unset, openfusion falls back to
+    mechanical head/tail character truncation (no model call).
+
+    The compressor model should have a context window at least as large as
+    the largest user message you want to handle (typically 1M-class).
+    """
+    base_url: str
+    api_key: str
+    model: str
+    label: str | None = None
+    extra_body: dict[str, Any] | None = None
+    max_input_tokens: int | None = Field(default=None, ge=1)
+    # Max output tokens for the compressed user message. Compression prompts
+    # ask the model to target `target_chars` chars in the output, so this
+    # should be sized to that target.
+    max_output_tokens: int = Field(default=4096, ge=1)
 
 
 class SelfFusionConfig(BaseModel):
@@ -212,9 +303,9 @@ class AnalysisConfig(BaseModel):
 
 
 class TimeoutsConfig(BaseModel):
-    member_seconds: float = Field(default=120.0, gt=0)
-    judge_seconds: float = Field(default=180.0, gt=0)
-    total_seconds: float = Field(default=300.0, gt=0)
+    member_seconds: float = Field(default=1200.0, gt=0)
+    judge_seconds: float = Field(default=1800.0, gt=0)
+    total_seconds: float = Field(default=3000.0, gt=0)
 
 
 class GatewayAuthConfig(BaseModel):
@@ -253,6 +344,8 @@ class PassThroughConfig(BaseModel):
     base_url: str
     api_key: str
     model: str
+    auth_type: AuthType = Field(default=AuthType.API_KEY)
+    extra_body: dict[str, Any] | None = None
 
     @field_validator("base_url")
     @classmethod
@@ -262,9 +355,16 @@ class PassThroughConfig(BaseModel):
 
 class OpenFusionConfig(BaseModel):
     preset: Preset | None = None
+    strip_thinking: bool = True
     strategy: Strategy = Strategy.SELF_FUSION
     aggregator: Aggregator = Aggregator.JUDGE
     panel: list[PanelMember] = Field(default_factory=list)
+    layer1_panel: list[PanelMember] = Field(default_factory=list)
+    layer2_panel: list[PanelMember] = Field(default_factory=list)
+    # Optional compressor for the 1M MoA two-layer flow. When set and the user
+    # message overflows the smallest L2 budget, a single shared compressor call
+    # summarizes the user task to fit. When unset, head/tail truncation is used.
+    compressor: CompressorConfig | None = None
     judge: JudgeConfig | None = None
     self_fusion: SelfFusionConfig = Field(default_factory=SelfFusionConfig)
     debate: DebateConfig = Field(default_factory=DebateConfig)
@@ -278,7 +378,12 @@ class OpenFusionConfig(BaseModel):
     cost_controls: CostControlsConfig = Field(default_factory=CostControlsConfig)
     tools: ToolsConfig = Field(default_factory=ToolsConfig)
     pass_through: PassThroughConfig | None = None
+    # Extra models reachable by direct model-id pass-through (e.g. Anthropic via
+    # anthropic_oauth). These do NOT participate in fusion panel/layer/judge —
+    # they are only indexed for direct addressing via `model: <id>`.
+    extra_pass_through: list[PanelMember] = Field(default_factory=list)
     fusion_model_name: str = "openfusion"
+    fusion_display_name: str = "OpenFusion SingleLayer MoA"
     # Allow clients to override panel/judge/preset/tools per request via the
     # `openfusion` request field (used by the playground). Off by default: when
     # on it's still bounded by gateway auth, cost ceilings, and rate limits.
@@ -290,7 +395,12 @@ class OpenFusionConfig(BaseModel):
     # side-by-side view). Per-request via the `openfusion` override; off for the
     # plain API so intermediate answers aren't exposed by default.
     expose_panel: bool = False
-
+    # When true (legacy default), any Layer 1 or Layer 2 member failure hard-fails
+    # the entire two-layer (1M MoA) request. When false (default), failed members
+    # are dropped and the request continues with the surviving members — graceful
+    # degradation, matching the single-layer panel's behavior. Independent of
+    # `strategy` (only affects Strategy.TWO_LAYER). All-failed layers still hard-fail.
+    strict_two_layer: bool = False
     def resolved_pass_through(self) -> PassThroughConfig:
         if self.pass_through is not None:
             return self.pass_through
@@ -303,6 +413,62 @@ class OpenFusionConfig(BaseModel):
             model=member.model,
         )
 
+
+    def pass_through_members(self) -> dict[str, PanelMember]:
+        """Index every configured upstream model by its ``model`` id.
+
+        Lets clients hit the openfusion URL with ``model: <member_model>`` and
+        get a direct pass-through to the real upstream — no need to know each
+        provider's ``base_url``, ``api_key``, or ``auth_type``. Sources, in
+        priority order (earlier entries win on duplicate model ids):
+
+          1. ``panel`` (single-layer fan-out members)
+          2. ``layer1_panel`` + ``layer2_panel`` (MoA two-layer members)
+          3. ``judge`` + ``compressor``
+          4. ``pass_through`` (single-model router / solo branch)
+
+        This is what makes the openfusion endpoint a single URL through which
+        every "model used in the panel" is reachable.
+        """
+        out: dict[str, PanelMember] = {}
+
+        def add(member: PanelMember) -> None:
+            if member.model not in out:
+                out[member.model] = member
+
+        for m in self.panel:
+            add(m)
+        for m in self.layer1_panel:
+            add(m)
+        for m in self.layer2_panel:
+            add(m)
+        if self.judge is not None:
+            add(self.judge.as_member(label="judge"))
+        if self.compressor is not None:
+            add(
+                PanelMember(
+                    base_url=self.compressor.base_url,
+                    api_key=self.compressor.api_key,
+                    model=self.compressor.model,
+                    label=self.compressor.label or "compressor",
+                    extra_body=self.compressor.extra_body,
+                    max_input_tokens=self.compressor.max_input_tokens,
+                )
+            )
+        if self.pass_through is not None:
+            add(
+                PanelMember(
+                    base_url=self.pass_through.base_url,
+                    api_key=self.pass_through.api_key,
+                    model=self.pass_through.model,
+                    label="pass-through",
+                    auth_type=self.pass_through.auth_type,
+                    extra_body=self.pass_through.extra_body,
+                )
+            )
+        for m in self.extra_pass_through:
+            add(m)
+        return out
 
 def _apply_preset(raw: dict[str, Any]) -> dict[str, Any]:
     """Fill panel/judge/tools defaults from a named preset.
@@ -363,7 +529,7 @@ def _expand_env(value: Any) -> Any:
                     f"Export it before starting, e.g. `export {env_name}=...`, "
                     f"or replace the ${{{env_name}}} placeholder in your config."
                 )
-            return env_value
+            return env_value.replace("\r", "").strip()
 
         return _ENV_PATTERN.sub(replacer, value)
     if isinstance(value, dict):

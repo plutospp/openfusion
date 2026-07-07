@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import stat
+import sys
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,7 @@ def test_save_and_load_roundtrip() -> None:
     assert load_saved_key() == "sk-or-123"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="chmod 0o600 is not enforced on Windows")
 def test_saved_key_file_is_private() -> None:
     save_key("sk-or-123")
     mode = stat.S_IMODE(credentials_path().stat().st_mode)

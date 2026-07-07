@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import logging
 import random
 from collections.abc import Awaitable, Callable
+import httpx
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -17,12 +19,36 @@ from openfusion.metrics import METRICS
 from openfusion.tools import apply_web_tools
 from openfusion.upstream import UpstreamClient, extract_response_usage
 
+logger = logging.getLogger(__name__)
 
-@dataclass
-class MemberFailure:
-    label: str
-    reason: str
-    status_code: int | None = None
+
+
+
+
+# Default input context budget (tokens) when PanelMember.max_input_tokens
+# is not set. The canonical source of truth for each model's context window
+# is the per-member `max_input_tokens` field in openfusion.yaml. The
+# fallback here is intentionally a single constant rather than a per-model
+# lookup table: deployments own their own budget decisions.
+_FALLBACK_CONTEXT_TOKENS = 131072
+# Reserve for the model's reply. The L2 packet itself is allowed to fill
+# (context - this) tokens; output is capped separately by panel_max_tokens.
+_OUTPUT_RESERVE_TOKENS = 4096
+# Rough chars-per-token for budget math when exact tokenizer isn't available.
+# Underestimates for code, overestimates for English — conservative either way.
+_CHARS_PER_TOKEN = 4
+
+
+def resolve_member_context_tokens(member: "PanelMember") -> int:
+    """Resolve the input context budget (tokens) for a panel member.
+
+    Only PanelMember.max_input_tokens is honored. There is no per-model
+    lookup table by design: every deployment declares its own per-member
+    budgets in openfusion.yaml. When unset, falls back to _FALLBACK_CONTEXT_TOKENS.
+    """
+    if member.max_input_tokens is not None:
+        return member.max_input_tokens
+    return _FALLBACK_CONTEXT_TOKENS
 
 
 @dataclass
@@ -32,6 +58,13 @@ class MemberResponse:
     model: str
     usage: dict[str, float] | None = None
     raw: dict[str, Any] | None = None
+
+
+@dataclass
+class MemberFailure:
+    label: str
+    reason: str
+    status_code: int | None = None
 
 
 @dataclass
@@ -65,12 +98,81 @@ class PanelResult:
         return total
 
 
+def expand_layer1_members(config: OpenFusionConfig) -> list[tuple[PanelMember, dict[str, Any]]]:
+    """Expand Layer 1 panel members. For Strategy.TWO_LAYER, hard-fail on any
+    configured L1 member with an empty API key to enforce the 'no skip path'
+    invariant. For other strategies, skip-and-warn (preserve single-layer
+    flexibility)."""
+    for m in config.layer1_panel:
+        if not (m.api_key and m.api_key.strip()):
+            reason = "empty API key (env var not set?)"
+            if config.strategy == Strategy.TWO_LAYER:
+                logger.error(
+                    "OpenFusion 1M MoA L1 FAIL: label=%s model=%s status=skipped reason=%s",
+                    m.label or m.model, m.model, reason,
+                )
+                raise UpstreamError(
+                    f"OpenFusion 1M MoA: Layer 1 panel member '{m.label or m.model}' "
+                    f"(model={m.model}) has an empty API key. "
+                    f"Set the corresponding env var to enable it; the two-layer "
+                    f"strategy refuses to silently skip configured members."
+                )
+            logger.warning(
+                "Skipping Layer 1 panel member '%s' (model=%s): %s",
+                m.label or m.model, m.model, reason,
+            )
+    active = [m for m in config.layer1_panel if m.api_key and m.api_key.strip()]
+    return [(m, {}) for m in active]
+
+
+def expand_layer2_members(config: OpenFusionConfig) -> list[tuple[PanelMember, dict[str, Any]]]:
+    """Expand Layer 2 panel members. For Strategy.TWO_LAYER, hard-fail on any
+    configured L2 member with an empty API key to enforce the 'no skip path'
+    invariant. For other strategies, skip-and-warn (preserve single-layer
+    flexibility)."""
+    for m in config.layer2_panel:
+        if not (m.api_key and m.api_key.strip()):
+            reason = "empty API key (env var not set?)"
+            if config.strategy == Strategy.TWO_LAYER:
+                logger.error(
+                    "OpenFusion 1M MoA L2 FAIL: label=%s model=%s status=skipped reason=%s",
+                    m.label or m.model, m.model, reason,
+                )
+                raise UpstreamError(
+                    f"OpenFusion 1M MoA: Layer 2 panel member '{m.label or m.model}' "
+                    f"(model={m.model}) has an empty API key. "
+                    f"Set the corresponding env var to enable it; the two-layer "
+                    f"strategy refuses to silently skip configured members."
+                )
+            logger.warning(
+                "Skipping Layer 2 panel member '%s' (model=%s): %s",
+                m.label or m.model, m.model, reason,
+            )
+    active = [m for m in config.layer2_panel if m.api_key and m.api_key.strip()]
+    return [(m, {}) for m in active]
+
+
 def expand_panel_members(config: OpenFusionConfig) -> list[tuple[PanelMember, dict[str, Any]]]:
-    """Return panel members with per-member sampling overrides."""
+    """Return panel members with per-member sampling overrides, skipping those with empty API keys."""
+    if config.strategy == Strategy.TWO_LAYER:
+        l1 = [m for m, _ in expand_layer1_members(config)]
+        l2 = [m for m, _ in expand_layer2_members(config)] if hasattr(config, "layer2_panel") else []
+        return [(m, {}) for m in l1 + l2]
+    active_panel: list[PanelMember] = []
+    for m in config.panel:
+        if m.api_key and m.api_key.strip():
+            active_panel.append(m)
+        else:
+            logger.warning(
+                "Skipping panel member '%s' (model=%s): empty API key. "
+                "Set the corresponding env var to enable it.",
+                m.label or m.model,
+                m.model,
+            )
     if config.strategy == Strategy.SELF_FUSION:
-        if not config.panel:
-            raise UpstreamError("Self-fusion requires at least one panel member in config")
-        base_member = config.panel[0]
+        if not active_panel:
+            raise UpstreamError("Self-fusion requires at least one active panel member in config")
+        base_member = active_panel[0]
         spread = config.self_fusion.temperature_spread
         members: list[tuple[PanelMember, dict[str, Any]]] = []
         for index in range(config.self_fusion.n):
@@ -85,16 +187,52 @@ def expand_panel_members(config: OpenFusionConfig) -> list[tuple[PanelMember, di
             members.append((member, overrides))
         return members
 
-    return [(member, {}) for member in config.panel]
+    return [(member, {}) for member in active_panel]
 
 
-def _extract_content(payload: dict[str, Any]) -> str:
+def _strip_think(content: str) -> str:
+    """Remove inline chain-of-thought some models embed as <think>...</think> or <thought>...</thought>.
+
+    Keeps only the answer that follows the (last) think/thought block. Models like MiniMax
+    and Gemma put reasoning directly in ``content`` instead of a separate field; without this,
+    the judge would wade through a member's raw reasoning as if it were the answer.
+    """
+    if "</think>" in content:
+        content = content.rsplit("</think>", 1)[1]
+    elif "<think>" in content:
+        return ""  # unterminated think block — no answer reached
+
+    if "</thought>" in content:
+        content = content.rsplit("</thought>", 1)[1]
+    elif "<thought>" in content:
+        return ""  # unterminated thought block — no answer reached
+
+    return content.strip()
+
+
+def _extract_content(payload: dict[str, Any], *, strip_thinking: bool = True) -> str:
     choices = payload.get("choices") or []
     if not choices:
         return ""
     message = choices[0].get("message") or {}
-    content = message.get("content")
-    return content if isinstance(content, str) else ""
+    content = message.get("content") or ""
+    reasoning = message.get("reasoning_content")
+
+    # Capture tool_calls from the panel member and format as readable text for the judge.
+    tool_calls = message.get("tool_calls")
+    if tool_calls and isinstance(tool_calls, list):
+        tc_text = "\n".join(
+            f"[Proposed tool call: {tc.get('function', {}).get('name', '?')}({tc.get('function', {}).get('arguments', '{}')})]"
+            for tc in tool_calls
+            if isinstance(tc, dict)
+        )
+        content = f"{tc_text}\n{content}" if content else tc_text
+
+    if reasoning and not strip_thinking:
+        return f"<think>\n{reasoning}\n</think>\n\n{content}"
+    if not isinstance(content, str):
+        return ""
+    return _strip_think(content) if strip_thinking else content
 
 
 async def _call_member(
@@ -127,6 +265,31 @@ async def _call_member(
     if config.cache.enabled:
         body = mark_cache_breakpoint(body)
 
+    # Per-member extra body: override base fields, or drop one by setting it null
+    # (e.g. nemotron-super rejects `thinking`, so its config nulls it out).
+    if member.extra_body:
+        for key, value in member.extra_body.items():
+            if value is None:
+                body.pop(key, None)
+            else:
+                body[key] = value
+
+    # Defensive body cleanup for non-streaming panel calls:
+    #   1) Some upstreams (e.g. nemotron on NVIDIA NIM) reject the
+    #      `stream_options` field when `stream=False`. Strip it.
+    #   2) When both `max_tokens` and `max_completion_tokens` are present
+    #      (the newer OpenAI clients send both for compatibility), some
+    #      upstreams (e.g. deepseek-v4 on BytePlus) reject the request.
+    #      Prefer the newer `max_completion_tokens` and drop the legacy
+    #      `max_tokens` to satisfy those upstreams.
+    #   3) Some upstreams (e.g. Mistral) reject unknown fields like
+    #      `store`. Strip it to satisfy strict validators.
+    # These are safe no-ops for upstreams that don't carry the field.
+    body.pop("stream_options", None)
+    body.pop("store", None)
+    if "max_completion_tokens" in body:
+        body.pop("max_tokens", None)
+
     deadline = asyncio.get_running_loop().time() + timeout
     attempt = 0
     while True:
@@ -151,7 +314,7 @@ async def _call_member(
                 raise UpstreamError("Expected non-streaming upstream response")
             return MemberResponse(
                 label=member.label or member.model,
-                content=_extract_content(payload),
+                content=_extract_content(payload, strip_thinking=config.strip_thinking),
                 model=member.model,
                 usage=extract_response_usage(payload),
                 raw=payload,
@@ -162,7 +325,15 @@ async def _call_member(
                 backoff = min(2**attempt + random.random(), 8.0)
                 if cancel_event.is_set():
                     raise asyncio.CancelledError() from exc
-                await asyncio.sleep(backoff)
+                # Cap the retry sleep against the remaining per-call deadline,
+                # so a long 429 backoff can't blow past the caller's budget.
+                remaining_after_backoff = deadline - asyncio.get_running_loop().time()
+                sleep_for = min(backoff, max(0.0, remaining_after_backoff))
+                if sleep_for <= 0:
+                    raise TimeoutError(
+                        f"Member {member.label} exceeded timeout (429 backoff would exceed budget)"
+                    )
+                await asyncio.sleep(sleep_for)
                 continue
             raise
 
@@ -253,19 +424,19 @@ async def gather_panel(
 ) -> PanelResult:
     """Fan out to all panel members concurrently with graceful degradation.
 
-    ``on_member(label, model, succeeded, content)`` is awaited as each member finishes, so
-    callers can stream live progress.
+    Supports two-layer panel fanning where layer 1 models (e.g. 1M context models)
+    are queried first, and layer 2 models (smaller context models) receive a compact
+    synthesis packet containing the original user task (last 3000 chars) + layer 1
+    outputs.
     """
-    members = expand_panel_members(config)
-    if not members:
-        raise UpstreamError("No panel members configured")
-
     cancel = cancel_event or asyncio.Event()
     timeout = config.timeouts.member_seconds
 
     async def run_member(
         member: PanelMember,
         overrides: dict[str, Any],
+        m_body: dict[str, Any],
+        m_config: OpenFusionConfig,
     ) -> MemberResponse | MemberFailure:
         label = member.label or member.model
         outcome: MemberResponse | MemberFailure
@@ -273,10 +444,10 @@ async def gather_panel(
             outcome = await _call_member(
                 client,
                 member,
-                request_body,
-                config,
+                m_body,
+                m_config,
                 overrides,
-                timeout=timeout,
+                timeout=_member_timeout_for_wave(),
                 cancel_event=cancel,
             )
         except asyncio.CancelledError:
@@ -296,28 +467,560 @@ async def gather_panel(
             content = outcome.content if isinstance(outcome, MemberResponse) else ""
             await on_member(label, member.model, ok, content)
         return outcome
+    # Whole-panel wall-clock budget. Independent of `member_seconds` (which is a
+    # per-call ceiling): `total_seconds` caps the entire gather across retries,
+    # two-layer waves, and any debate rounds that follow. If the deadline
+    # elapses mid-wave, surviving tasks are recorded as MemberFailure so the
+    # request still synthesizes from any completed members.
+    total_budget: float | None = config.timeouts.total_seconds
+    _loop = asyncio.get_running_loop()
+    panel_deadline: float | None = (
+        _loop.time() + total_budget if total_budget is not None else None
+    )
 
-    tasks = [
-        asyncio.create_task(run_member(member, overrides))
-        for member, overrides in members
-    ]
-    try:
-        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
-    finally:
-        for task in tasks:
+    def _remaining_budget() -> float | None:
+        """Seconds left on the panel-wide deadline, or None if no cap."""
+        if panel_deadline is None:
+            return None
+        return max(0.0, panel_deadline - _loop.time())
+
+    def _member_timeout_for_wave() -> float:
+        """Per-call timeout for the next wave: min(member_seconds, remaining total)."""
+        remaining = _remaining_budget()
+        if remaining is None:
+            return timeout
+        return min(timeout, remaining) if remaining > 0 else 0.0
+
+    async def _await_wave(
+        tasks: list[asyncio.Task[Any]],
+    ) -> tuple[list[Any], list[asyncio.Task[Any]]]:
+        """Wait for `tasks` until they finish OR the panel deadline elapses.
+
+        Returns the survivors' resolved values/exceptions and the list of
+        tasks that were still pending at the deadline (after cancel). The
+        caller records pending tasks as MemberFailure so already-completed
+        work isn't discarded on a deadline overrun.
+
+        BOTH outcomes AND pending are returned in the SAME ORDER as the
+        input `tasks` list. `asyncio.wait` returns sets, so we rebuild the
+        ordered lists from the original `tasks` rather than from `done` or
+        `pending`. Callers (judge synthesis, progress events, failure
+        summaries, tests) all rely on stable, config-order iteration.
+
+        If gather_panel itself is cancelled (e.g. client disconnect), all
+        spawned member tasks are cancelled and drained before the
+        CancelledError propagates — otherwise in-flight HTTP retries keep
+        burning provider tokens on a request the client no longer cares about.
+        """
+        if not tasks:
+            return [], []
+        remaining = _remaining_budget()
+        done: set[asyncio.Task[Any]]
+        pending: set[asyncio.Task[Any]]
+        try:
+            if remaining is None:
+                done, pending = await asyncio.wait(
+                    tasks, return_when=asyncio.ALL_COMPLETED
+                )
+            else:
+                done, pending = await asyncio.wait(
+                    tasks, timeout=remaining, return_when=asyncio.ALL_COMPLETED
+                )
+        except BaseException:
+            # Client cancel (or any unexpected exception during the wait).
+            # Ensure no child task outlives us: cancel every task we own,
+            # then drain so cancellation actually takes effect, then re-raise.
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        # Deadline path (no exception): cancel the wait's pending set and
+        # drain so each child finishes its CancelledError before we inspect
+        # the done set. Tasks still running but reported as `done` (i.e.
+        # finished naturally between the timeout and this line) are left
+        # alone — they may carry real outcomes.
+        for task in pending:
             if not task.done():
                 task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        # Reconstruct both outcomes and pending in the ORIGINAL config order,
+        # not the (set) iteration order returned by asyncio.wait.
+        outcomes: list[Any] = []
+        ordered_pending: list[asyncio.Task[Any]] = []
+        for task in tasks:
+            if task in done:
+                if task.cancelled():
+                    # Defensive: a task completed-as-cancelled should not
+                    # happen here (we cancelled `pending`, not `done`), but
+                    # treat it as a timeout-style failure rather than crash.
+                    outcomes.append(asyncio.TimeoutError())
+                    continue
+                exc = task.exception()
+                outcomes.append(exc if exc is not None else task.result())
+            elif task in pending:
+                ordered_pending.append(task)
+        return outcomes, ordered_pending
 
-    result = PanelResult()
-    for outcome in outcomes:
-        if isinstance(outcome, MemberResponse):
-            result.responses.append(outcome)
-        elif isinstance(outcome, MemberFailure):
-            result.failures.append(outcome)
-        elif isinstance(outcome, asyncio.CancelledError):
-            raise outcome
-        elif isinstance(outcome, Exception):
-            result.failures.append(MemberFailure(label="unknown", reason=str(outcome)))
+    async def _notify_deadline_failures(
+        pending: list[asyncio.Task[Any]],
+        task_meta: dict[asyncio.Task[Any], tuple[str, str]],
+    ) -> None:
+        """Fire `on_member` for tasks cancelled by the panel-wide deadline.
+
+        `run_member` normally fires the progress callback for both successes
+        and pre-deadline failures. Tasks that miss the panel total_seconds
+        deadline are cancelled by `_await_wave` and never reach that point,
+        so streaming progress would jump from "N completed" straight to
+        synthesis with no failure event. This helper closes that gap by
+        emitting one `on_member(label, model, ok=False, content="")` per
+        timed-out task, in the same order pending was returned.
+        """
+        if on_member is None:
+            return
+        for task in pending:
+            label, model = task_meta.get(task, (task.get_name() or "unknown", "unknown"))
+            try:
+                await on_member(label, model, False, "")
+            except Exception as exc:  # noqa: BLE001 - progress callback must never break the panel
+                logger.warning(
+                    "on_member callback raised for deadline-failed label=%s: %s",
+                    label, exc,
+                )
+
+    def _partition_outcomes(
+        outcomes: list[Any], pending: list[asyncio.Task[Any]]
+    ) -> tuple[list[MemberResponse], list[MemberFailure]]:
+        responses: list[MemberResponse] = []
+        failures: list[MemberFailure] = []
+        for outcome in outcomes:
+            if isinstance(outcome, MemberResponse):
+                responses.append(outcome)
+            elif isinstance(outcome, MemberFailure):
+                failures.append(outcome)
+            elif isinstance(outcome, asyncio.CancelledError):
+                raise outcome
+            elif isinstance(outcome, Exception):
+                failures.append(MemberFailure(label="unknown", reason=str(outcome)))
+        # Tasks still running when the panel deadline hit become
+        # MemberFailure(timeout). Their cancellation in _await_wave is what
+        # causes them to end up in `pending`.
+        for task in pending:
+            label = task.get_name() or "unknown"
+            failures.append(
+                MemberFailure(
+                    label=label,
+                    reason="panel total timeout reached",
+                )
+            )
+        return responses, failures
+
+    # --- Two-Layer Strategy Execution Flow ---
+    if config.strategy == Strategy.TWO_LAYER:
+        # Fallback: if layer1_panel is empty, derive both layers from config.panel
+        # by separating 1M context models (L1) from the rest (L2).
+        # Fallback: if layer1_panel is empty, derive both layers from config.panel
+        # by separating 1M context models (L1) from the rest (L2).
+        # Strict mode: if no 1M-class model is found, we hard-fail rather
+        # than silently reclassifying non-1M models into L1 (which would
+        # defeat the context-window purpose of the two-layer flow).
+        if not config.layer1_panel:
+            l1_set = {"deepseek-v4-pro", "minimax-m3", "nemotron-3-super", "gemini-3.1-pro-preview"}
+            l1 = []
+            l2 = []
+            for member in config.panel:
+                model_lower = member.model.lower()
+                if any(name in model_lower for name in l1_set):
+                    l1.append(member)
+                else:
+                    l2.append(member)
+            if not l1:
+                raise UpstreamError(
+                    "OpenFusion 1M MoA requires at least one 1M-context Layer 1 model "
+                    "(deepseek-v4-pro, minimax-m3, nemotron-3-super, or gemini-3.1-pro-preview), "
+                    "but none were found in the configured panel. "
+                    "Set layer1_panel explicitly in openfusion.yaml or add a 1M-context model."
+                )
+            # Create a local copy to avoid mutating the shared config object.
+            config = config.model_copy(update={
+                "layer1_panel": l1,
+                "layer2_panel": l2,
+            })
+
+        l1_members = expand_layer1_members(config)
+        if not l1_members:
+            raise UpstreamError("No active Layer 1 panel members configured for two_layer strategy")
+
+        # Wave 1: Run Layer 1 models
+        l1_config = config.model_copy(update={"strip_thinking": False})
+        l1_tasks = [
+            asyncio.create_task(
+                run_member(m, o, request_body, l1_config),
+                name=f"L1:{m.label or m.model}",
+            )
+            for m, o in l1_members
+        ]
+        l1_task_meta: dict[asyncio.Task[Any], tuple[str, str]] = {
+            task: (m.label or m.model, m.model)
+            for task, (m, _) in zip(l1_tasks, l1_members, strict=True)
+        }
+        # Wave 1: Run Layer 1 models (bounded by the panel-wide deadline).
+        l1_outcomes, l1_pending = await _await_wave(l1_tasks)
+        await _notify_deadline_failures(l1_pending, l1_task_meta)
+        l1_responses, l1_failures = _partition_outcomes(l1_outcomes, l1_pending)
+
+        # Structured logging of Layer 1 outcomes (per-member success/failure).
+        for resp in l1_responses:
+            logger.info(
+                "OpenFusion 1M MoA L1 ok: label=%s model=%s len=%d",
+                resp.label, resp.model, len(resp.content),
+            )
+        for fail in l1_failures:
+            logger.warning(
+                "OpenFusion 1M MoA L1 FAIL/SKIP: label=%s status=%s reason=%s",
+                fail.label,
+                fail.status_code,
+                fail.reason,
+            )
+        logger.info(
+            "OpenFusion 1M MoA L1 summary: succeeded=%d failed=%d total=%d",
+            len(l1_responses), len(l1_failures), len(l1_responses) + len(l1_failures),
+        )
+
+        # Two-layer failure handling. Default (strict_two_layer=False) drops
+        # failed members and continues with survivors — graceful degradation,
+        # matching single-layer panel behavior. Strict mode (legacy) hard-fails
+        # the entire request when any configured member fails.
+        if l1_failures:
+            if config.strict_two_layer:
+                reasons = "; ".join(f"{f.label}: {f.reason}" for f in l1_failures)
+                raise UpstreamError(
+                    f"OpenFusion 1M MoA: one or more Layer 1 members failed: {reasons}"
+                )
+            for fail in l1_failures:
+                logger.warning(
+                    "OpenFusion 1M MoA L1 SKIPPED (non-strict): label=%s status=%s reason=%s",
+                    fail.label,
+                    fail.status_code,
+                    fail.reason,
+                )
+        if not l1_responses:
+            reasons = "; ".join(f"{f.label}: {f.reason}" for f in l1_failures)
+            raise UpstreamError(f"All Layer 1 panel members failed: {reasons}")
+
+        l2_members = expand_layer2_members(config)
+        # Strict mode: if no L2 members are configured/active, we hard-fail
+        # rather than silently returning un-synthesized L1 responses.
+        # This guarantees that the two-layer flow always routes through L2.
+        if not l2_members:
+            raise UpstreamError(
+                "OpenFusion 1M MoA requires at least one active Layer 2 panel member, "
+                "but none are configured. Set layer2_panel in openfusion.yaml or provide "
+                "a non-empty api_key for a configured Layer 2 model."
+            )
+
+        # Build the L1 expert-answer block (shared across all L2 members).
+        l1_text = "\n\n".join(f"### Expert {resp.label}\n{resp.content}" for resp in l1_responses)
+        original_messages = request_body.get("messages") or []
+        user_msg = ""
+        for message in reversed(original_messages):
+            if message.get("role") == "user":
+                user_msg = str(message.get("content", ""))
+                break
+
+        # Static prompt template fragments. Sizes are in characters; the actual
+        # per-L2 budget math uses token estimates via _CHARS_PER_TOKEN.
+        _l2_instruction = (
+            "Your task: Synthesize these expert answers to write the final, "
+            "most accurate response. Identify consensus, resolve contradictions, "
+            "and incorporate unique insights."
+        )
+        _l2_header = "Original User Request:\n"
+        _l2_sep1 = "\n\nHere are the first-stage expert answers to the request:\n"
+        _l2_sep2 = "\n\n"
+        _fixed_overhead_chars = (
+            len(_l2_header) + len(_l2_sep1) + len(_l2_sep2) + len(_l2_instruction)
+        )
+
+        # Per-L2-member user_budget (chars available for the user task after
+        # subtracting L1 packet + framing overhead). We use this to decide
+        # whether a compressor call is needed.
+        def _user_budget_chars(ctx_tokens: int) -> int:
+            budget = max(1024, (ctx_tokens - _OUTPUT_RESERVE_TOKENS) * _CHARS_PER_TOKEN)
+            return max(0, budget - len(l1_text) - _fixed_overhead_chars)
+
+        # Detect: would any L2 need to truncate the user message?
+        needs_compression = False
+        min_user_budget_chars = float("inf")
+        if config.compressor is not None and user_msg:
+            for member, _ in l2_members:
+                ctx = resolve_member_context_tokens(member)
+                b = _user_budget_chars(ctx)
+                min_user_budget_chars = min(min_user_budget_chars, b)
+            if len(user_msg) > min_user_budget_chars:
+                needs_compression = True
+
+        # If compression is needed, fire ONE shared call to the configured
+        # compressor model. Result is shared across all L2 members.
+        compressed_user_msg: str | None = None
+        if needs_compression and config.compressor is not None and client is not None:
+            target_chars = max(512, int(min_user_budget_chars))
+            compressor_member = PanelMember(
+                base_url=config.compressor.base_url,
+                api_key=config.compressor.api_key,
+                model=config.compressor.model,
+                label=config.compressor.label or "compressor",
+                max_input_tokens=config.compressor.max_input_tokens,
+                extra_body=config.compressor.extra_body,
+            )
+            compress_prompt = (
+                "You are a context compressor. Below is a user request that may be too long "
+                f"to fit a downstream model's context window (target size: ~{target_chars} characters). "
+                "Produce a compressed version of the user's request that preserves all the facts, "
+                "constraints, code blocks, and key details needed to answer it. Keep the same language. "
+                "Do not add commentary, headers, or metadata — output ONLY the compressed request, "
+                f"aiming for under {target_chars} characters.\n\n"
+                "---- USER REQUEST ----\n"
+                f"{user_msg}\n"
+                "---- END USER REQUEST ----\n"
+            )
+            # Respect the panel-wide total_seconds budget: if the deadline has
+            # already passed (e.g. L1 ate the whole budget), skip compression
+            # entirely and let L2 fall back to per-model truncation. Firing a
+            # doomed compressor call would just waste the rest of the budget
+            # before L2 even starts.
+            compressor_remaining = _remaining_budget()
+            if compressor_remaining is not None and compressor_remaining <= 0:
+                logger.warning(
+                    "OpenFusion 1M MoA compressor SKIPPED: panel total_seconds "
+                    "budget exhausted before L2; falling back to per-L2 truncation"
+                )
+            else:
+                compressor_timeout = (
+                    min(config.timeouts.member_seconds, compressor_remaining)
+                    if compressor_remaining is not None
+                    else config.timeouts.member_seconds
+                )
+                try:
+                    comp_resp = await client.chat_completion(
+                        compressor_member,
+                        {
+                            "messages": [{"role": "user", "content": compress_prompt}],
+                            "max_tokens": config.compressor.max_output_tokens,
+                            "temperature": 0.0,
+                        },
+                        stream=False,
+                        timeout=compressor_timeout,
+                        phase="compressor",
+                    )
+                    if isinstance(comp_resp, dict):
+                        choices = comp_resp.get("choices") or []
+                        if choices:
+                            msg = choices[0].get("message") or {}
+                            compressed = msg.get("content")
+                            if isinstance(compressed, str) and compressed.strip():
+                                compressed_user_msg = compressed
+                                logger.info(
+                                    "OpenFusion 1M MoA compressor fired: "
+                                    "in=%d chars out=%d chars target=%d",
+                                    len(user_msg), len(compressed_user_msg), target_chars,
+                                )
+                            else:
+                                logger.warning(
+                                    "OpenFusion 1M MoA compressor returned empty content; "
+                                    "falling back to truncation"
+                                )
+                except UpstreamError as exc:
+                    logger.warning(
+                        "OpenFusion 1M MoA compressor failed (%s); falling back to truncation",
+                        exc,
+                    )
+                except (httpx.HTTPError, asyncio.TimeoutError, ConnectionError, OSError) as exc:
+                    # Timeouts, network errors, and connection refusals are the
+                    # likeliest compressor failures (it may be reading a ~1M-token
+                    # input). Treat them the same as upstream errors: log and
+                    # fall back to per-L2 head/tail truncation so the 1M MoA
+                    # request still completes.
+                    logger.warning(
+                        (
+                            "OpenFusion 1M MoA compressor transport error "
+                            "(%s); falling back to truncation"
+                        ),
+                        exc,
+                    )
+                except Exception as exc:  # noqa: BLE001 - last-resort safety net
+                    logger.warning(
+                        (
+                            "OpenFusion 1M MoA compressor unexpected error "
+                            "(%s); falling back to truncation"
+                        ),
+                        exc,
+                    )
+
+        # Choose the user message for the L2 packet: compressed output if
+        # available, otherwise the original (which _build_l2_body_for_member
+        # will truncate per-member if it overflows).
+        effective_user_msg = compressed_user_msg if compressed_user_msg is not None else user_msg
+
+        def _build_l2_body_for_member(member: PanelMember) -> dict[str, Any]:
+            """Build an L2 request body sized to the member's input context.
+
+            Budget allocation (all in tokens; converted to chars via
+            _CHARS_PER_TOKEN for truncation, since the upstream tokenizer is
+            not available here):
+              - _OUTPUT_RESERVE_TOKENS: headroom for the model's reply
+              - L1 expert answers: never truncated (the whole point of L2 is
+                to synthesize them; truncation defeats the purpose)
+              - L2 instruction + prompt framing: always kept verbatim
+              - user message: takes whatever budget remains; if the user msg
+                overflows that budget, head+tail truncation with a sentinel
+                marks the cut, proportional to the remaining budget.
+            """
+            ctx_tokens = resolve_member_context_tokens(member)
+            budget_chars = max(
+                1024,  # never go below 1k chars of user context
+                (ctx_tokens - _OUTPUT_RESERVE_TOKENS) * _CHARS_PER_TOKEN,
+            )
+            l1_chars = len(l1_text)
+            user_budget = budget_chars - l1_chars - _fixed_overhead_chars
+            if user_budget < 512:
+                # L1 expert answers alone exceed the model's input context.
+                # Force a minimum user slot by truncating L1 to half its size
+                # — extreme corner case, log a warning.
+                logger.warning(
+                    "OpenFusion 1M MoA L2 fit: L1 expert answers (%d chars) leave "
+                    "<512 chars for the user task in model=%s ctx=%d. Truncating L1.",
+                    l1_chars, member.model, ctx_tokens,
+                )
+                # Rebuild l1_text truncated to fit
+                per_expert_budget = max(200, (budget_chars - _fixed_overhead_chars - 512) // max(1, len(l1_responses)))
+                truncated_parts = []
+                for resp in l1_responses:
+                    text = resp.content
+                    if len(text) > per_expert_budget:
+                        text = text[:per_expert_budget] + "\n...[truncated]"
+                    truncated_parts.append(f"### Expert {resp.label}\n{text}")
+                local_l1_text = "\n\n".join(truncated_parts)
+                user_budget = budget_chars - len(local_l1_text) - _fixed_overhead_chars
+            else:
+                local_l1_text = l1_text
+
+            if user_budget >= len(effective_user_msg):
+                task_summary = effective_user_msg
+            else:
+                # Head+tail truncation with a sentinel. Keep at least 200 chars
+                # on each side so both ends remain grounded. This branch only
+                # fires when compressor was not configured or failed; if the
+                # compressor succeeded, len(effective_user_msg) <= min budget
+                # and this branch is unreachable for any L2.
+                keep = max(200, user_budget - 64)  # 64 chars for the sentinel
+                head = keep // 2
+                tail = keep - head
+                task_summary = (
+                    effective_user_msg[:head]
+                    + f"\n\n... [context truncated to fit {member.model}'s {ctx_tokens}-token context window] ...\n\n"
+                    + effective_user_msg[-tail:]
+                )
+            l2_content = (
+                _l2_header + task_summary + _l2_sep1 + local_l1_text + _l2_sep2 + _l2_instruction
+            )
+            l2_messages = [{"role": "user", "content": l2_content}]
+            member_body = copy.deepcopy(request_body)
+            member_body["messages"] = l2_messages
+            # Globally strip client-side tools and tool_choice from the L2 body.
+            # Layer 2 is synthesis-only, so we prevent L2 models from attempting
+            # native tool calling or returning 422s.
+            member_body.pop("tools", None)
+            member_body.pop("tool_choice", None)
+            # Defensive body cleanup for non-streaming L2 calls:
+            # strip stream_options (rejected by nemotron when stream=False),
+            # prefer max_completion_tokens over legacy max_tokens
+            # (rejected by deepseek-v4 when both are present),
+            # and strip the `store` field (rejected by Mistral strict validators).
+            member_body.pop("stream_options", None)
+            member_body.pop("store", None)
+            if "max_completion_tokens" in member_body:
+                member_body.pop("max_tokens", None)
+            return member_body
+
+        # Wave 2: Run Layer 2 models. Each L2 member gets its own body sized to
+        # its max_input_tokens so large-context models keep the full user message
+        # while small-context models get a head+tail truncated user task.
+        l2_config = config.model_copy(update={"strip_thinking": False})
+        l2_tasks = [
+            asyncio.create_task(
+                run_member(m, o, _build_l2_body_for_member(m), l2_config),
+                name=f"L2:{m.label or m.model}",
+            )
+            for m, o in l2_members
+        ]
+        l2_task_meta: dict[asyncio.Task[Any], tuple[str, str]] = {
+            task: (m.label or m.model, m.model)
+            for task, (m, _) in zip(l2_tasks, l2_members, strict=True)
+        }
+        # Wave 2: bounded by the same panel-wide deadline as L1.
+        l2_outcomes, l2_pending = await _await_wave(l2_tasks)
+        await _notify_deadline_failures(l2_pending, l2_task_meta)
+        l2_responses, l2_failures = _partition_outcomes(l2_outcomes, l2_pending)
+        for fail in l2_failures:
+            logger.warning(
+                "OpenFusion 1M MoA L2 FAIL/SKIP: label=%s status=%s reason=%s",
+                fail.label,
+                fail.status_code,
+                fail.reason,
+            )
+        logger.info(
+            "OpenFusion 1M MoA L2 summary: succeeded=%d failed=%d total=%d",
+            len(l2_responses), len(l2_failures), len(l2_responses) + len(l2_failures),
+        )
+
+        # Two-layer L2 failure handling — symmetric with L1 above.
+        # Default (strict_two_layer=False) drops failures, continues with survivors.
+        # Strict mode (legacy) hard-fails the entire request.
+        if l2_failures:
+            if config.strict_two_layer:
+                reasons = "; ".join(f"{f.label}: {f.reason}" for f in l2_failures)
+                raise UpstreamError(
+                    f"OpenFusion 1M MoA: one or more Layer 2 members failed: {reasons}"
+                )
+            for fail in l2_failures:
+                logger.warning(
+                    "OpenFusion 1M MoA L2 SKIPPED (non-strict): label=%s status=%s reason=%s",
+                    fail.label,
+                    fail.status_code,
+                    fail.reason,
+                )
+        if not l2_responses:
+            reasons = "; ".join(f"{f.label}: {f.reason}" for f in l2_failures)
+            raise UpstreamError(
+                f"All Layer 2 panel members failed for OpenFusion 1M MoA: {reasons}"
+            )
+        result = PanelResult(responses=l2_responses, failures=l1_failures + l2_failures)
+        METRICS.record_panel(succeeded=len(result.responses), failed=len(result.failures))
+        return result
+
+    # --- Standard Single-Layer Panel Flow ---
+    members = expand_panel_members(config)
+    if not members:
+        raise UpstreamError("No panel members configured")
+
+    tasks = [
+        asyncio.create_task(
+            run_member(member, overrides, request_body, config),
+            name=member.label or member.model,
+        )
+        for member, overrides in members
+    ]
+    task_meta: dict[asyncio.Task[Any], tuple[str, str]] = {
+        task: (member.label or member.model, member.model)
+        for task, (member, _) in zip(tasks, members, strict=True)
+    }
+    outcomes, pending = await _await_wave(tasks)
+    await _notify_deadline_failures(pending, task_meta)
+    responses, failures = _partition_outcomes(outcomes, pending)
+    result = PanelResult(responses=responses, failures=failures)
 
     METRICS.record_panel(succeeded=len(result.responses), failed=len(result.failures))
 
@@ -329,8 +1032,23 @@ async def gather_panel(
         members_by_label = {
             (member.label or member.model): (member, overrides) for member, overrides in members
         }
-        for _ in range(config.debate.rounds):
+        remaining_rounds = config.debate.rounds
+        while remaining_rounds > 0:
             if cancel.is_set():
+                break
+            # Honor the panel-wide total deadline: stop debate as soon as the
+            # remaining budget is exhausted (or non-positive). `_member_timeout_for_wave`
+            # returns min(member_seconds, remaining total), so even rounds that
+            # start under-budget can't blow past `total_seconds`.
+            remaining_budget = _remaining_budget()
+            if remaining_budget is not None and remaining_budget <= 0:
+                logger.warning(
+                    (
+                        "OpenFusion debate: panel total_seconds budget exhausted "
+                        "after %d round(s); stopping"
+                    ),
+                    config.debate.rounds - remaining_rounds,
+                )
                 break
             result = await _run_debate_round(
                 request_body,
@@ -338,8 +1056,9 @@ async def gather_panel(
                 members_by_label,
                 config,
                 client,
-                timeout=timeout,
+                timeout=_member_timeout_for_wave(),
                 cancel_event=cancel,
             )
+            remaining_rounds -= 1
 
     return result

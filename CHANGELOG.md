@@ -31,6 +31,16 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   hard). `mode: never` gives pure routing; `mode: heuristic` fuses hard prompts
   and routes the rest. See `examples/route.yaml.example` and `ROADMAP.md`.
 
+
+- **Single URL for every panel model** — every model referenced by `panel`,
+  `layer1_panel`, `layer2_panel`, the judge, the compressor, and `pass_through`
+  is now reachable through the openfusion endpoint by addressing it directly
+  (`model: "<member_model>"`). Previously only the configured `pass_through`
+  model was reachable that way; panel members each had their own provider
+  URL that callers had to know. The new `OpenFusionConfig.pass_through_members()`
+  helper is the single source of truth for the per-model routing table, and
+  `/v1/models` now lists every panel-layer member too.
+
 ### Fixed
 - Router SOLO requests now forward the configured single model upstream instead
   of the literal string `"openfusion"`.

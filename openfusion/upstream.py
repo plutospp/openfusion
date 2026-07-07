@@ -10,7 +10,30 @@ from typing import Any
 
 import httpx
 
-from openfusion.config import PanelMember
+from openfusion.auth import (
+    OAuthTransportError,
+    build_anthropic_headers,
+    build_anthropic_messages_request,
+    build_antigravity_headers,
+    build_antigravity_request,
+    extract_system_from_openai,
+    merge_antigravity_sse_chunks,
+    normalize_anthropic_response,
+    normalize_anthropic_stream_chunk,
+    normalize_antigravity_response,
+    normalize_antigravity_stream_chunk,
+    normalize_codex_response,
+    normalize_codex_stream_chunk,
+    parse_gemini_cli_credentials,
+    resolve_antigravity_credentials,
+)
+from openfusion.codex import (
+    get_codex_account_id,
+    codex_responses_url,
+    codex_headers,
+    strip_codex_output_caps,
+)
+from openfusion.config import AuthType, PanelMember
 from openfusion.errors import UpstreamError
 from openfusion.metrics import METRICS
 
@@ -30,6 +53,36 @@ class UpstreamClient:
             await self._client.aclose()
 
     async def chat_completion(
+        self,
+        member: PanelMember,
+        body: dict[str, Any],
+        *,
+        stream: bool,
+        timeout: float | None = None,
+        phase: str | None = None,
+    ) -> dict[str, Any] | AsyncIterator[dict[str, Any]]:
+        """Dispatch to the right transport based on auth_type, normalize response.
+
+        All transports return an OpenAI-compatible shape so panel/judge/pass-through
+        extraction code works unchanged.
+        """
+        if member.auth_type == AuthType.ANTHROPIC_OAUTH:
+            return await self._anthropic_dispatch(
+                member, body, stream=stream, timeout=timeout, phase=phase
+            )
+        if member.auth_type == AuthType.ANTIGRAVITY_OAUTH:
+            return await self._antigravity_dispatch(
+                member, body, stream=stream, timeout=timeout, phase=phase
+            )
+        if member.auth_type == AuthType.OPENAI_CODEX_OAUTH:
+            return await self._codex_dispatch(
+                member, body, stream=stream, timeout=timeout, phase=phase
+            )
+        return await self._openai_chat_completion(
+            member, body, stream=stream, timeout=timeout, phase=phase
+        )
+
+    async def _openai_chat_completion(
         self,
         member: PanelMember,
         body: dict[str, Any],
@@ -63,6 +116,177 @@ class UpstreamClient:
             label=member.label,
             phase=phase,
         )
+
+    async def codex_responses(
+        self,
+        url: str,
+        headers: dict[str, str],
+        body: dict[str, Any],
+        *,
+        timeout: float | None = None,
+        label: str | None = None,
+        phase: str | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """POST to a Codex Responses endpoint and yield raw SSE event chunks."""
+        payload = {**body, "stream": True}
+        request_timeout = httpx.Timeout(timeout) if timeout is not None else None
+        return self._stream_chat_completion(
+            url,
+            headers,
+            payload,
+            request_timeout,
+            label=label,
+            phase=phase,
+        )
+
+    async def _anthropic_dispatch(
+        self,
+        member: PanelMember,
+        body: dict[str, Any],
+        *,
+        stream: bool,
+        timeout: float | None = None,
+        phase: str | None = None,
+    ) -> dict[str, Any] | AsyncIterator[dict[str, Any]]:
+        """Anthropic Messages API transport with OpenAI-format normalization."""
+        system, messages = extract_system_from_openai(body.get("messages", []))
+        request_timeout = httpx.Timeout(timeout) if timeout is not None else None
+        url = f"{member.base_url.rstrip('/')}/v1/messages"
+        headers = build_anthropic_headers(member.api_key)
+        payload = build_anthropic_messages_request(
+            model=member.model,
+            messages=messages,
+            system=system,
+            max_tokens=body.get("max_tokens"),
+            stream=stream,
+        )
+        if stream:
+            raw = self._stream_chat_completion(
+                url, headers, payload, request_timeout,
+                label=member.label, phase=phase,
+            )
+            return self._normalize_stream(
+                raw, normalize_anthropic_stream_chunk, member.model
+            )
+        raw = await self._json_chat_completion(
+            url, headers, payload, request_timeout,
+            label=member.label, phase=phase,
+        )
+        return normalize_anthropic_response(raw)
+
+    async def _antigravity_dispatch(
+        self,
+        member: PanelMember,
+        body: dict[str, Any],
+        *,
+        stream: bool,
+        timeout: float | None = None,
+        phase: str | None = None,
+    ) -> dict[str, Any] | AsyncIterator[dict[str, Any]]:
+        """Antigravity CCA transport with OpenAI-format normalization."""
+        try:
+            creds = parse_gemini_cli_credentials(member.api_key)
+            access_token, project_id = await resolve_antigravity_credentials(
+                creds, self._client, member.base_url
+            )
+        except OAuthTransportError as exc:
+            raise UpstreamError(str(exc)) from exc
+        request_timeout = httpx.Timeout(timeout) if timeout is not None else None
+        url = f"{member.base_url.rstrip('/')}/v1internal:streamGenerateContent?alt=sse"
+        headers = build_antigravity_headers(access_token)
+        system, messages = extract_system_from_openai(body.get("messages", []))
+        payload = build_antigravity_request(
+            model=member.model,
+            project_id=project_id,
+            messages=messages,
+            system_instruction=system,
+            max_output_tokens=body.get("max_tokens") or body.get("max_output_tokens"),
+        )
+        if stream:
+            raw = self._stream_chat_completion(
+                url, headers, payload, request_timeout,
+                label=member.label, phase=phase,
+            )
+            return self._normalize_stream(
+                raw, normalize_antigravity_stream_chunk, member.model
+            )
+        # The CCA endpoint (streamGenerateContent?alt=sse) always returns SSE, even for
+        # non-streaming panel calls — aggregate the raw chunks into one response.
+        raw_stream = self._stream_chat_completion(
+            url, headers, payload, request_timeout,
+            label=member.label, phase=phase,
+        )
+        try:
+            chunks = [chunk async for chunk in raw_stream]
+            merged = merge_antigravity_sse_chunks(chunks)
+        except UpstreamError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - normalize all parse failures
+            raise UpstreamError(f"antigravity response parse failed: {exc}") from exc
+        normalized = normalize_antigravity_response(merged, member.model)
+        # Guard against silent empty responses: a successful HTTP 200 that
+        # produced no visible text (e.g. a malformed upstream body or a
+        # post-quota chunk that slipped past the >=400 status check) should
+        # be treated as a failure so the panel records it as a MemberFailure
+        # rather than a "L1 ok len=0" phantom answer.
+        if not normalized.get("choices", [{}])[0].get("message", {}).get("content"):
+            raise UpstreamError(
+                "antigravity returned an empty response (no visible content)",
+            )
+        return normalized
+
+    async def _codex_dispatch(
+        self,
+        member: PanelMember,
+        body: dict[str, Any],
+        *,
+        stream: bool,
+        timeout: float | None = None,
+        phase: str | None = None,
+    ) -> dict[str, Any] | AsyncIterator[dict[str, Any]]:
+        """Codex Responses API transport with OpenAI-format normalization."""
+        system, messages = extract_system_from_openai(body.get("messages", []))
+        account_id = get_codex_account_id(member.api_key)
+        url = codex_responses_url(member.base_url)
+        headers = codex_headers(member.api_key, account_id)
+        payload = {
+            "model": member.model,
+            "instructions": system or "You are a helpful assistant.",
+            "input": messages,
+            "stream": True,
+        }
+        payload = strip_codex_output_caps(payload)
+        request_timeout = httpx.Timeout(timeout) if timeout is not None else None
+
+        if stream:
+            raw = self._stream_chat_completion(
+                url, headers, payload, request_timeout,
+                label=member.label, phase=phase,
+            )
+            return self._normalize_stream(
+                raw, normalize_codex_stream_chunk, member.model
+            )
+
+        # The Codex endpoint always returns SSE, even for non-streaming calls.
+        # Aggregate the raw chunks into one response.
+        raw_stream = self._stream_chat_completion(
+            url, headers, payload, request_timeout,
+            label=member.label, phase=phase,
+        )
+        chunks = [chunk async for chunk in raw_stream]
+        return normalize_codex_response(chunks, member.model)
+
+    async def _normalize_stream(
+        self,
+        raw_stream: AsyncIterator[dict[str, Any]],
+        normalizer: Any,
+        model: str,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Wrap a raw SSE stream, yielding OpenAI-compatible chunks."""
+        async for chunk in raw_stream:
+            normalized = normalizer(chunk, model)
+            if normalized is not None:
+                yield normalized
 
     async def _json_chat_completion(
         self,
@@ -137,9 +361,9 @@ class UpstreamClient:
 
             try:
                 async for line in response.aiter_lines():
-                    if not line or not line.startswith("data: "):
+                    if not line or not line.startswith("data:"):
                         continue
-                    data = line[6:]
+                    data = line[5:].strip()
                     if data == "[DONE]":
                         break
                     try:
@@ -225,6 +449,7 @@ class UpstreamClient:
                 latency_ms=latency_ms,
                 usage=usage,
             )
+
 
 
 def extract_response_usage(payload: dict[str, Any]) -> dict[str, float] | None:
