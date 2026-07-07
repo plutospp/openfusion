@@ -147,6 +147,52 @@ async def test_cascade_rung_prompt_contains_aggregate_and_proposal(mock_router) 
     user_content = rung_bodies[0]["messages"][1]["content"]
     # The rung should contain both candidate answer sections.
     assert "Consolidated answer" in user_content or "###" in user_content
+    # The proposal block must carry the resolved tier number, never "tier None"
+    # (regression: positional tiers left member.tier unset, rendering "tier None").
+    assert "tier 2" in user_content
+    assert "tier None" not in user_content
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cascade_skips_member_with_empty_api_key(mock_router) -> None:
+    """A cascade member with an empty API key is skipped (no doomed call), and
+    tiers/ladder are computed over the surviving members only."""
+    call_models: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        call_models.append(body.get("model", "?"))
+        return httpx.Response(200, json=_completion("ok"))
+
+    mock_router.post("https://mock.upstream/v1/chat/completions").mock(side_effect=handler)
+
+    # Middle member has no key → skipped; leaves a 2-member cascade (no rungs).
+    members = [
+        PanelMember(base_url="https://mock.upstream/v1", api_key="k", model="m1", label="t1"),
+        PanelMember(base_url="https://mock.upstream/v1", api_key="", model="m2", label="t2"),
+        PanelMember(base_url="https://mock.upstream/v1", api_key="k", model="m3", label="t3"),
+    ]
+    config = OpenFusionConfig(
+        strategy=Strategy.CASCADE,
+        aggregator=Aggregator.JUDGE,
+        panel=members,
+        judge=None,
+        timeouts=TimeoutsConfig(member_seconds=5, judge_seconds=5, total_seconds=30),
+    )
+    client = UpstreamClient()
+
+    result = await gather_panel(
+        {"messages": [{"role": "user", "content": "hi"}]},
+        config,
+        client,
+    )
+
+    # The keyless member never fired a request.
+    assert "m2" not in call_models
+    assert set(call_models) == {"m1", "m3"}
+    # 2 survivors → 2-element PanelResult (cascade aggregate + top-tier proposal).
+    assert len(result.responses) == 2
     await client.aclose()
 
 
@@ -290,10 +336,13 @@ async def test_cascade_usage_accumulation(mock_router) -> None:
 
     cascade_agg = result.responses[0]
     assert cascade_agg.usage is not None
-    # The aggregate should carry the accumulated prompt_tokens from P_1 (3)
-    # plus the rung's prompt_tokens (10) = 13 (or more, depending on which
-    # proposals feed into the aggregate).
-    assert cascade_agg.usage["prompt_tokens"] >= 10
+    # n=3: the single rung (tier 2) folds its own usage plus BOTH consumed
+    # proposals — the carried aggregate P_1 (3/1/4) and the rung's own proposal
+    # P_2 (3/1/4) — plus the rung call itself (10/5/15). P_3 is the separate
+    # top-tier block, not part of the cascade aggregate.
+    assert cascade_agg.usage["prompt_tokens"] == 16  # 3 + 3 + 10
+    assert cascade_agg.usage["completion_tokens"] == 7  # 1 + 1 + 5
+    assert cascade_agg.usage["total_tokens"] == 23  # 4 + 4 + 15
     await client.aclose()
 
 

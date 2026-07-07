@@ -9,7 +9,7 @@ the result is still bounded by the server's cost ceilings, auth, and rate limits
 
 from __future__ import annotations
 
-import contextlib
+import logging
 from typing import Any
 
 from openfusion.config import (
@@ -20,6 +20,8 @@ from openfusion.config import (
     Preset,
     Strategy,
 )
+
+logger = logging.getLogger(__name__)
 
 MAX_OVERRIDE_PANEL = 6
 MAX_OVERRIDE_TOKENS = 8192
@@ -81,8 +83,14 @@ def apply_overrides(config: OpenFusionConfig, override: dict[str, Any]) -> OpenF
 
     strategy_val = override.get("strategy")
     if isinstance(strategy_val, str):
-        with contextlib.suppress(ValueError):
+        try:
             new.strategy = Strategy(strategy_val)
+        except ValueError:
+            logger.warning(
+                "Ignoring invalid strategy override %r (valid: %s)",
+                strategy_val,
+                ", ".join(s.value for s in Strategy),
+            )
 
     tools = override.get("tools")
     if isinstance(tools, dict):

@@ -660,6 +660,9 @@ def resolve_strategy_config(cfg: OpenFusionConfig) -> OpenFusionConfig:
     - Ties on the top tier: first-listed member wins (deterministic).
     - Returns cfg unchanged for all other strategies.
     """
+    if cfg.strategy not in (Strategy.PARALLEL, Strategy.CASCADE):
+        return cfg
+
     if cfg.strategy == Strategy.CASCADE:
         if len(cfg.panel) < 2:
             raise ValueError(
@@ -672,20 +675,24 @@ def resolve_strategy_config(cfg: OpenFusionConfig) -> OpenFusionConfig:
                 "Cascade strategy requires aggregator: judge "
                 "(vote/ranked have no meaning for the final rung)."
             )
-    if cfg.strategy not in (Strategy.PARALLEL, Strategy.CASCADE):
-        return cfg
-    if cfg.judge is not None:
-        return cfg
+
     members = cfg.panel
     if not members:
         return cfg
 
+    # Validate tiers BEFORE the explicit-judge early return so a mixed-tier
+    # misconfig surfaces the same ValueError whether or not a judge is set
+    # (otherwise it would slip through to run_cascade as a 502 instead of 400).
     has_explicit = [m.tier is not None for m in members]
     if any(has_explicit) and not all(has_explicit):
         raise ValueError(
             "Mixed tier configuration: either all panel members must set 'tier' "
             "explicitly or none may. Remove 'tier' from all members or set it on all."
         )
+
+    # An explicit judge wins (allows aggregating with an out-of-panel model).
+    if cfg.judge is not None:
+        return cfg
 
     tiers = (
         [m.tier for m in members]

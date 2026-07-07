@@ -7,9 +7,10 @@ import copy
 import logging
 import random
 from collections.abc import Awaitable, Callable
-import httpx
 from dataclasses import dataclass, field
 from typing import Any
+
+import httpx
 
 from openfusion.cache import mark_cache_breakpoint
 from openfusion.config import OpenFusionConfig, PanelMember, Strategy
@@ -19,8 +20,6 @@ from openfusion.metrics import METRICS
 from openfusion.prompt_builder import extract_system_instructions, render_transcript
 from openfusion.tools import apply_web_tools
 from openfusion.upstream import UpstreamClient, extract_response_usage, sanitize_upstream_body
-
-
 
 logger = logging.getLogger(__name__)
 
@@ -247,6 +246,7 @@ async def _call_member(
     *,
     timeout: float,
     cancel_event: asyncio.Event,
+    apply_tools: bool = True,
 ) -> MemberResponse:
     body = copy.deepcopy(request_body)
     body.pop("model", None)
@@ -261,8 +261,10 @@ async def _call_member(
             body[key] = overrides[key]
 
     # Give panel members server-side web search when configured, so they can
-    # gather complementary evidence for the judge to synthesize.
-    body = apply_web_tools(body, config.tools)
+    # gather complementary evidence for the judge to synthesize. Synthesis-only
+    # calls (cascade rungs) opt out via apply_tools.
+    if apply_tools:
+        body = apply_web_tools(body, config.tools)
 
     # Mark the shared prefix so self-fusion's N samples reuse a cached prompt.
     if config.cache.enabled:
@@ -626,7 +628,6 @@ async def gather_panel(
             on_member=on_member,
             run_member=run_member,
             await_wave=_await_wave,
-            partition_outcomes=_partition_outcomes,
             notify_deadline_failures=_notify_deadline_failures,
             remaining_budget=_remaining_budget,
             member_timeout=_member_timeout_for_wave,

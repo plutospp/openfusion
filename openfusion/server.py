@@ -35,7 +35,6 @@ from openfusion.config import (
     PassThroughConfig,
     ResponseCacheConfig,
     RouteModel,
-    Strategy,
     load_config,
     resolve_strategy_config,
 )
@@ -431,8 +430,6 @@ def create_app(
                 cfg = apply_overrides(cfg, override)
 
             cfg = fill_missing_keys(cfg, app.state.runtime_api_key)
-            # Auto-derive judge for PARALLEL/CASCADE when judge is omitted.
-            cfg = resolve_strategy_config(cfg)
             if is_missing_api_key(cfg):
                 raise InvalidRequestError(
                     "No upstream API key configured. Add one in the playground "
@@ -451,17 +448,24 @@ def create_app(
             wants_fusion = model in _FUSION_ALIASES or model == cfg.fusion_model_name
             if wants_fusion:
                 if model in FUSION_MODEL_STRATEGIES:
-                    # Generic map lookup: set strategy + display name, then re-derive
-                    # judge in case the map updated the strategy to PARALLEL/CASCADE.
+                    # Generic map lookup: set strategy + display name.
                     strategy = FUSION_MODEL_STRATEGIES[model]
                     cfg = cfg.model_copy(update={
                         "strategy": strategy,
                         "fusion_model_name": model,
                         "fusion_display_name": model,
                     })
-                    cfg = resolve_strategy_config(cfg)
                 else:
                     cfg = cfg.model_copy(update={"fusion_model_name": model})
+                # Auto-derive the judge and validate PARALLEL/CASCADE requirements
+                # now that the final strategy is known. Only fused requests reach
+                # this — a direct-model pass-through never validates cascade config,
+                # so a `strategy: cascade` server no longer 502s pass-through traffic.
+                # ValueError (misconfig) → 400, not a generic 502.
+                try:
+                    cfg = resolve_strategy_config(cfg)
+                except ValueError as exc:
+                    raise InvalidRequestError(str(exc)) from exc
             routed: PassThroughConfig | None = None
             # Follow-up turn detection: if the conversation history already
             # contains assistant tool_calls or tool results, the client is

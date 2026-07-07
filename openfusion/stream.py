@@ -9,7 +9,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
-from openfusion.config import OpenFusionConfig
+from openfusion.config import OpenFusionConfig, Strategy
 from openfusion.panel import PanelResult, expand_panel_members, gather_panel
 from openfusion.ranked import pick_best
 from openfusion.synthesize import ANALYSIS_SENTINEL, extract_tool_calls, synthesize
@@ -138,10 +138,22 @@ async def gather_with_progress(
     members = expand_panel_members(config)
     panel_models = [member.model for member, _ in members]
     total = len(members)
+
+    # For cascade, proposal callbacks and rung callbacks flow through the
+    # same queue. Track them separately so `completed` never exceeds `total`
+    # for either stage (FUSION-REVIEW 4.11 + plan §3.6).
+    is_cascade = config.strategy == Strategy.CASCADE
+    rung_total = max(0, total - 2) if is_cascade else 0
+    rung_done = 0
+
+    initial_message = f"Querying {total} model{'s' if total != 1 else ''}"
+    if is_cascade and rung_total > 0:
+        initial_message += f" + {rung_total} aggregation rung{'s' if rung_total != 1 else ''}"
+
     yield _progress(
         {
             "stage": "panel",
-            "message": f"Querying {total} model{'s' if total != 1 else ''}",
+            "message": initial_message,
             "models": panel_models,
             "total": total,
             "judge": config.judge.model if config.judge else None,
@@ -150,8 +162,17 @@ async def gather_with_progress(
 
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
 
-    async def on_member(label: str, model: str, ok: bool, content: str) -> None:
-        await queue.put({"model": model, "label": label, "ok": ok, "content": content})
+    async def on_member(
+        label: str,
+        model: str,
+        ok: bool,
+        content: str,
+        *,
+        stage: str = "panel_member",
+    ) -> None:
+        await queue.put(
+            {"model": model, "label": label, "ok": ok, "content": content, "stage": stage}
+        )
 
     task = asyncio.create_task(
         gather_panel(request_body, config, client, cancel_event=cancel_event, on_member=on_member)
@@ -162,6 +183,20 @@ async def gather_with_progress(
             item = await asyncio.wait_for(queue.get(), timeout=0.2)
         except TimeoutError:
             continue
+        stage = item.get("stage", "panel_member")
+        if stage == "cascade_rung":
+            rung_done += 1
+            yield _progress(
+                {
+                    "stage": "cascade_rung",
+                    "aggregator": item["model"],
+                    "ok": item["ok"],
+                    "completed": rung_done,
+                    "total": rung_total,
+                }
+            )
+            continue
+        # Proposal callback (panel_member stage).
         done += 1
         if config.expose_panel and item["ok"]:
             yield _sse_line(

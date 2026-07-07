@@ -7,6 +7,7 @@ import copy
 import json
 import re
 import uuid
+from collections.abc import AsyncIterator
 from typing import Any
 
 from openfusion.codex import (

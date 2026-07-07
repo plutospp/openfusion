@@ -70,7 +70,7 @@ def _build_rung_messages(
     aggregate_content: str,
     aggregate_label: str,
     proposal: MemberResponse,
-    member: PanelMember,
+    tier: int,
 ) -> list[dict[str, Any]]:
     """Build the messages for a single cascade rung call.
 
@@ -94,7 +94,7 @@ def _build_rung_messages(
     user_content = (
         f"{system_block}{transcript_block}"
         f"### {aggregate_label}\n{aggregate_content}\n\n"
-        f"### {proposal.label} answer (tier {member.tier})\n{proposal.content}"
+        f"### {proposal.label} answer (tier {tier})\n{proposal.content}"
     )
     return [
         {"role": "system", "content": _RUNG_SYSTEM_PROMPT},
@@ -110,6 +110,7 @@ async def _run_rung(
     aggregate: MemberResponse,
     proposal: MemberResponse,
     *,
+    tier: int,
     timeout: float,
     cancel_event: asyncio.Event,
 ) -> MemberResponse:
@@ -128,7 +129,7 @@ async def _run_rung(
         aggregate.content,
         aggregate.label,
         proposal,
-        member,
+        tier,
     )
 
     body = copy.deepcopy(request_body)
@@ -154,7 +155,7 @@ async def _run_rung(
     # Rough chars-per-token (mirrors panel.py _CHARS_PER_TOKEN); reserve output.
     budget_tokens = max(1024, ctx_tokens - 4096)
     aggregate_label = aggregate.label
-    proposal_label = f"{proposal.label} answer (tier {member.tier})"
+    proposal_label = f"{proposal.label} answer (tier {tier})"
     capped = _truncate_panel_responses(
         [(aggregate_label, aggregate.content), (proposal_label, proposal.content)],
         max_tokens=budget_tokens,
@@ -189,30 +190,28 @@ async def _run_rung(
         {},  # no sampling overrides for rungs
         timeout=timeout,
         cancel_event=cancel_event,
+        # Rungs are synthesis-only: web tools follow the judge's setting
+        # (plan §3.8), not the proposal wave's.
+        apply_tools=config.tools.apply_to_judge,
     )
 
-    # Accumulate usage so the final aggregate carries cumulative cost.
-    if rung_resp.usage and aggregate.usage:
-        accumulated = dict(rung_resp.usage)
-        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-            if key in aggregate.usage:
-                accumulated[key] = accumulated.get(key, 0) + aggregate.usage[key]
-        if "cost" in aggregate.usage:
-            accumulated["cost"] = accumulated.get("cost", 0.0) + aggregate.usage["cost"]
+    # Accumulate usage so the final aggregate carries cumulative cost: the rung
+    # call itself, the carried-forward aggregate, AND the proposal consumed at
+    # this rung — its tokens were spent in the wave; dropping it undercounts.
+    sources = [u for u in (rung_resp.usage, aggregate.usage, proposal.usage) if u]
+    if sources:
+        accumulated: dict[str, float] = {}
+        for usage in sources:
+            for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                if key in usage:
+                    accumulated[key] = accumulated.get(key, 0) + usage[key]
+            if "cost" in usage:
+                accumulated["cost"] = accumulated.get("cost", 0.0) + usage["cost"]
         rung_resp = MemberResponse(
             label=rung_resp.label,
             content=rung_resp.content,
             model=rung_resp.model,
             usage=accumulated,
-            raw=rung_resp.raw,
-        )
-    elif aggregate.usage and not rung_resp.usage:
-        # Rung returned no usage; carry the aggregate's forward so cost isn't lost.
-        rung_resp = MemberResponse(
-            label=rung_resp.label,
-            content=rung_resp.content,
-            model=rung_resp.model,
-            usage=aggregate.usage,
             raw=rung_resp.raw,
         )
 
@@ -224,10 +223,6 @@ _RunMember = Callable[..., Awaitable[MemberResponse | MemberFailure]]
 _AwaitWave = Callable[
     [list["asyncio.Task[Any]"]],
     Awaitable[tuple[list[Any], list["asyncio.Task[Any]"]]],
-]
-_PartitionOutcomes = Callable[
-    [list[Any], list["asyncio.Task[Any]"]],
-    tuple[list[MemberResponse], list[MemberFailure]],
 ]
 _NotifyDeadlineFailures = Callable[
     [list["asyncio.Task[Any]"], dict["asyncio.Task[Any]", tuple[str, str]]],
@@ -246,7 +241,6 @@ async def run_cascade(
     on_member: Callable[[str, str, bool, str], Awaitable[None]] | None,
     run_member: _RunMember,
     await_wave: _AwaitWave,
-    partition_outcomes: _PartitionOutcomes,
     notify_deadline_failures: _NotifyDeadlineFailures,
     remaining_budget: _RemainingBudget,
     member_timeout: _MemberTimeout,
@@ -263,12 +257,25 @@ async def run_cascade(
     3. Return [A(n-1), P_n] so the judge fuses the cascade aggregate with the
        top-tier proposal.
     """
-    members = list(config.panel)
+    # Skip members with empty API keys (warn, like expand_panel_members does
+    # for the single-layer panel) so we never fire doomed HTTP calls, and so
+    # tiers/progress totals are computed over active members only.
+    members: list[PanelMember] = []
+    for m in config.panel:
+        if m.api_key and m.api_key.strip():
+            members.append(m)
+        else:
+            logger.warning(
+                "Skipping cascade panel member '%s' (model=%s): empty API key. "
+                "Set the corresponding env var to enable it.",
+                m.label or m.model,
+                m.model,
+            )
     if len(members) < 2:
         raise UpstreamError(
             "Cascade strategy requires at least 2 panel members "
             "(need a ladder), but only "
-            f"{len(members)} configured."
+            f"{len(members)} active (after skipping members with empty API keys)."
         )
     tiers = _resolve_tiers(members)
     # Order members ascending by tier; first-listed wins ties (deterministic).
@@ -422,7 +429,10 @@ async def run_cascade(
                 k, ordered_tiers[k], label_k,
             )
             if on_member is not None:
-                await on_member(label_k, member_k.model, False, "")
+                await on_member(
+                    label_k, member_k.model, False, "",
+                    stage="cascade_rung",
+                )
             continue
 
         # Fire the rung.
@@ -434,12 +444,16 @@ async def run_cascade(
                 member_k,
                 aggregate,
                 proposal_k,
+                tier=ordered_tiers[k],
                 timeout=member_timeout(),
                 cancel_event=cancel_event,
             )
             aggregate = rung_result
             if on_member is not None:
-                await on_member(label_k, member_k.model, True, rung_result.content)
+                await on_member(
+                    label_k, member_k.model, True, rung_result.content,
+                    stage="cascade_rung",
+                )
             logger.info(
                 "Cascade rung %d ok: tier=%d aggregator=%s len=%d",
                 k, ordered_tiers[k], label_k, len(rung_result.content),
@@ -453,12 +467,23 @@ async def run_cascade(
                 k, ordered_tiers[k], label_k, exc,
             )
             if on_member is not None:
-                await on_member(label_k, member_k.model, False, "")
-
+                await on_member(
+                    label_k, member_k.model, False, "",
+                    stage="cascade_rung",
+                )
     # --- Return [cascade aggregate, top-tier proposal] for the judge to fuse ---
     top_proposal = proposals[-1]
+    # Label with the actual resolved tier range feeding the aggregate (lowest
+    # through second-highest); the top tier's proposal is the separate block.
+    lo_tier = ordered_tiers[0]
+    hi_tier = ordered_tiers[-2]
+    agg_label = (
+        f"cascade(tier {lo_tier})"
+        if lo_tier == hi_tier
+        else f"cascade(tiers {lo_tier}..{hi_tier})"
+    )
     cascade_aggregate = MemberResponse(
-        label=f"cascade(tiers 1..{ordered_tiers[-1] - 1})",
+        label=agg_label,
         content=aggregate.content,
         model="cascade",
         usage=aggregate.usage,

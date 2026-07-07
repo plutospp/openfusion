@@ -19,6 +19,7 @@ from openfusion.cost import RequestPhase
 from openfusion.errors import UpstreamError
 from openfusion.panel import PanelResult
 from openfusion.prompt_builder import extract_system_instructions, render_transcript
+from openfusion.synthesize import _truncate_panel_responses
 from openfusion.upstream import UpstreamClient, sanitize_upstream_body
 
 logger = logging.getLogger(__name__)
@@ -33,10 +34,13 @@ _RANK_PROMPT = (
 def build_ranking_messages(
     original_messages: list[dict[str, Any]],
     panel: PanelResult,
+    max_panel_tokens: int = 120_000,
 ) -> list[dict[str, Any]]:
-    blocks = "\n\n".join(
-        f"[{i + 1}] {response.content}" for i, response in enumerate(panel.responses)
-    )
+    # Cap the injected candidate answers so N long panel responses can't blow the
+    # judge's context (mirrors synthesize.build_judge_messages). Longest first.
+    labeled = [(str(i + 1), r.content) for i, r in enumerate(panel.responses)]
+    capped = _truncate_panel_responses(labeled, max_panel_tokens)
+    blocks = "\n\n".join(f"[{label}] {content}" for label, content in capped)
     transcript = render_transcript(original_messages)
     system_text = extract_system_instructions(original_messages)
 
@@ -89,7 +93,7 @@ async def pick_best(
 
     judge_member = judge.as_member(label="ranker")
     body = copy.deepcopy(request_body)
-    body["messages"] = build_ranking_messages(messages, panel)
+    body["messages"] = build_ranking_messages(messages, panel, judge.max_panel_tokens)
     body.pop("model", None)
     for tool_key in ("tools", "tool_choice", "functions", "function_call"):
         body.pop(tool_key, None)
