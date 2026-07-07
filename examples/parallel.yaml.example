@@ -1,0 +1,31 @@
+# Parallel tiered fusion — all members propose concurrently, the highest-tier
+# member is auto-promoted to judge. Positional tiers: list order = low → high.
+# The judge field is omitted; resolve_strategy_config derives it at runtime as
+# the last (highest-positional) panel member (anthropic/claude-sonnet-4 here).
+
+strategy: parallel
+
+panel:
+  - base_url: https://openrouter.ai/api/v1
+    api_key: ${OPENROUTER_API_KEY}
+    model: openai/gpt-4o-mini
+  - base_url: https://openrouter.ai/api/v1
+    api_key: ${OPENROUTER_API_KEY}
+    model: deepseek/deepseek-v4-pro
+  - base_url: https://openrouter.ai/api/v1
+    api_key: ${OPENROUTER_API_KEY}
+    model: anthropic/claude-sonnet-4
+# judge omitted → auto-derived: claude-sonnet-4 (highest tier, positional index 3)
+
+pass_through:
+  base_url: https://openrouter.ai/api/v1
+  api_key: ${OPENROUTER_API_KEY}
+  model: openai/gpt-4o-mini
+
+timeouts:
+  member_seconds: 120
+  judge_seconds: 120
+  total_seconds: 300
+
+gateway:
+  api_keys: []

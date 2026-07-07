@@ -9,6 +9,7 @@ the result is still bounded by the server's cost ceilings, auth, and rate limits
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 
 from openfusion.config import (
@@ -77,6 +78,11 @@ def apply_overrides(config: OpenFusionConfig, override: dict[str, Any]) -> OpenF
             new.judge = new.judge.model_copy(update={"model": judge})
         else:
             new.judge = JudgeConfig(base_url=base_url, api_key=api_key, model=judge)
+
+    strategy_val = override.get("strategy")
+    if isinstance(strategy_val, str):
+        with contextlib.suppress(ValueError):
+            new.strategy = Strategy(strategy_val)
 
     tools = override.get("tools")
     if isinstance(tools, dict):
