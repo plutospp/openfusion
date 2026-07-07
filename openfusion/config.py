@@ -6,7 +6,7 @@ import os
 import re
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import yaml
 from pydantic import BaseModel, Field, field_validator
@@ -21,6 +21,8 @@ class Strategy(StrEnum):
     SELF_FUSION = "self_fusion"
     DEBATE = "debate"
     TWO_LAYER = "two_layer"
+    PARALLEL = "parallel"
+    CASCADE = "cascade"
 
 
 class RouterMode(StrEnum):
@@ -110,7 +112,9 @@ class PanelMember(BaseModel):
     auth_type: AuthType = Field(default=AuthType.API_KEY)
     anthropic: AnthropicAuthConfig | None = None
     antigravity: AntigravityAuthConfig | None = None
+    # TODO: retire `layer` in favor of `tier` (layer is never read; tier is the canonical field)
     layer: int = Field(default=1, ge=1, le=10)
+    tier: int | None = Field(default=None, ge=1, le=10)
     # Per-member input context budget in tokens. Drives how the L2 packet
     # (user task + L1 expert answers) is compacted before being sent to this
     # model. When None, falls back to _DEFAULT_MODEL_CONTEXT_TOKENS based on
@@ -150,12 +154,39 @@ class JudgeConfig(BaseModel):
     def strip_trailing_slash(cls, value: str) -> str:
         return value.rstrip("/")
 
-    _JUDGE_AUTH_MAP: dict[str, str] = {
+    _JUDGE_AUTH_MAP: ClassVar[dict[str, str]] = {
         JudgeTransport.CHAT_COMPLETIONS: AuthType.API_KEY,
         JudgeTransport.ANTHROPIC: AuthType.ANTHROPIC_OAUTH,
         JudgeTransport.ANTIGRAVITY: AuthType.ANTIGRAVITY_OAUTH,
         JudgeTransport.OPENAI_CODEX_RESPONSES: AuthType.OPENAI_CODEX_OAUTH,
     }
+
+    _AUTH_TO_TRANSPORT: ClassVar[dict[str, str]] = {
+        AuthType.API_KEY: JudgeTransport.CHAT_COMPLETIONS,
+        AuthType.ANTHROPIC_OAUTH: JudgeTransport.ANTHROPIC,
+        AuthType.ANTIGRAVITY_OAUTH: JudgeTransport.ANTIGRAVITY,
+        AuthType.OPENAI_CODEX_OAUTH: JudgeTransport.OPENAI_CODEX_RESPONSES,
+    }
+
+    @classmethod
+    def from_member(
+        cls, member: PanelMember, *, max_panel_tokens: int = 120_000
+    ) -> JudgeConfig:
+        """Inverse of as_member(): promote a PanelMember to a JudgeConfig.
+
+        Known limitation: JudgeConfig has no extra_body/max_input_tokens, so
+        member-specific upstream quirks are lost. Acceptable for v1.
+        """
+        transport = cls._AUTH_TO_TRANSPORT.get(
+            member.auth_type, JudgeTransport.CHAT_COMPLETIONS
+        )
+        return cls(
+            base_url=member.base_url,
+            api_key=member.api_key,
+            model=member.model,
+            transport=transport,
+            max_panel_tokens=max_panel_tokens,
+        )
 
     def as_member(self, label: str = "judge") -> PanelMember:
         """Create a PanelMember from this judge config with auth_type from transport."""
@@ -606,3 +637,51 @@ def load_config(path: str | Path | None = None) -> OpenFusionConfig:
     raw["gateway"] = {"api_keys": _load_gateway_keys(raw)}
     expanded = _expand_env(raw)
     return OpenFusionConfig.model_validate(expanded)
+
+
+# Map of well-known fusion model names to their Strategy.  Used by server.py
+# for both `wants_fusion` detection and model-name → strategy override, and by
+# /v1/models to surface them all without scattered string literals.
+FUSION_MODEL_STRATEGIES: dict[str, Strategy] = {
+    "OpenFusion 1M MoA": Strategy.TWO_LAYER,
+    "OpenFusion Parallel": Strategy.PARALLEL,
+    "OpenFusion Cascade": Strategy.CASCADE,
+}
+
+
+def resolve_strategy_config(cfg: OpenFusionConfig) -> OpenFusionConfig:
+    """Auto-derive judge from the highest-tier panel member for PARALLEL/CASCADE.
+
+    Rules:
+    - Only acts when strategy is PARALLEL or CASCADE and cfg.judge is None.
+    - An explicit cfg.judge always wins (allows aggregating with an out-of-panel model).
+    - Tier resolution: if any member sets `tier`, all must (mixed = ValueError).
+      If none set it, positional index+1 is used.
+    - Ties on the top tier: first-listed member wins (deterministic).
+    - Returns cfg unchanged for all other strategies.
+    """
+    if cfg.strategy not in (Strategy.PARALLEL, Strategy.CASCADE):
+        return cfg
+    if cfg.judge is not None:
+        return cfg
+    members = cfg.panel
+    if not members:
+        return cfg
+
+    has_explicit = [m.tier is not None for m in members]
+    if any(has_explicit) and not all(has_explicit):
+        raise ValueError(
+            "Mixed tier configuration: either all panel members must set 'tier' "
+            "explicitly or none may. Remove 'tier' from all members or set it on all."
+        )
+
+    tiers = (
+        [m.tier for m in members]
+        if all(has_explicit)
+        else list(range(1, len(members) + 1))
+    )
+
+    max_tier = max(tiers)
+    top_index = next(i for i, t in enumerate(tiers) if t == max_tier)
+    derived_judge = JudgeConfig.from_member(members[top_index])
+    return cfg.model_copy(update={"judge": derived_judge})

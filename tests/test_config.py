@@ -6,7 +6,18 @@ from pathlib import Path
 
 import pytest
 
-from openfusion.config import Aggregator, OpenFusionConfig, Strategy, load_config
+from openfusion.config import (
+    Aggregator,
+    AuthType,
+    FUSION_MODEL_STRATEGIES,
+    JudgeConfig,
+    JudgeTransport,
+    OpenFusionConfig,
+    PanelMember,
+    Strategy,
+    load_config,
+    resolve_strategy_config,
+)
 
 
 def test_load_example_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -167,3 +178,110 @@ def test_actual_openfusion_config(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "codex" not in labels
     assert config.judge is not None
     assert config.judge.model == "glm-5.2"
+
+
+
+
+def _member(model: str, auth_type: AuthType = AuthType.API_KEY, tier: int | None = None) -> PanelMember:
+    return PanelMember(
+        base_url="https://mock/v1",
+        api_key="k",
+        model=model,
+        auth_type=auth_type,
+        tier=tier,
+    )
+
+
+def _parallel_cfg(panel: list[PanelMember], judge: JudgeConfig | None = None) -> OpenFusionConfig:
+    return OpenFusionConfig(strategy=Strategy.PARALLEL, panel=panel, judge=judge)
+
+
+def test_fusion_model_strategies_keys() -> None:
+    assert "OpenFusion 1M MoA" in FUSION_MODEL_STRATEGIES
+    assert "OpenFusion Parallel" in FUSION_MODEL_STRATEGIES
+    assert "OpenFusion Cascade" in FUSION_MODEL_STRATEGIES
+    assert FUSION_MODEL_STRATEGIES["OpenFusion Parallel"] == Strategy.PARALLEL
+    assert FUSION_MODEL_STRATEGIES["OpenFusion Cascade"] == Strategy.CASCADE
+
+
+def test_strategy_enum_has_parallel_and_cascade() -> None:
+    assert Strategy.PARALLEL == "parallel"
+    assert Strategy.CASCADE == "cascade"
+
+
+def test_from_member_api_key() -> None:
+    m = _member("gpt-4o", AuthType.API_KEY)
+    j = JudgeConfig.from_member(m)
+    assert j.model == "gpt-4o"
+    assert j.transport == JudgeTransport.CHAT_COMPLETIONS
+
+
+def test_from_member_anthropic_oauth() -> None:
+    m = _member("claude-3", AuthType.ANTHROPIC_OAUTH)
+    j = JudgeConfig.from_member(m)
+    assert j.transport == JudgeTransport.ANTHROPIC
+
+
+def test_from_member_antigravity_oauth() -> None:
+    m = _member("gemini-3", AuthType.ANTIGRAVITY_OAUTH)
+    j = JudgeConfig.from_member(m)
+    assert j.transport == JudgeTransport.ANTIGRAVITY
+
+
+def test_from_member_codex_oauth() -> None:
+    m = _member("codex", AuthType.OPENAI_CODEX_OAUTH)
+    j = JudgeConfig.from_member(m)
+    assert j.transport == JudgeTransport.OPENAI_CODEX_RESPONSES
+
+
+def test_resolve_strategy_config_positional_tiers() -> None:
+    """No tier set → positional; last member becomes judge."""
+    cfg = _parallel_cfg([_member("m1"), _member("m2"), _member("m3")])
+    out = resolve_strategy_config(cfg)
+    assert out.judge is not None
+    assert out.judge.model == "m3"
+
+
+def test_resolve_strategy_config_explicit_tiers() -> None:
+    """Explicit tiers: highest-tier member wins."""
+    cfg = _parallel_cfg([
+        _member("m1", tier=1),
+        _member("m3", tier=3),
+        _member("m2", tier=2),
+    ])
+    out = resolve_strategy_config(cfg)
+    assert out.judge is not None
+    assert out.judge.model == "m3"
+
+
+def test_resolve_strategy_config_top_tie_first_wins() -> None:
+    """When two members share the highest tier, the first-listed wins."""
+    cfg = _parallel_cfg([
+        _member("m1", tier=2),
+        _member("m2", tier=2),
+    ])
+    out = resolve_strategy_config(cfg)
+    assert out.judge is not None
+    assert out.judge.model == "m1"
+
+
+def test_resolve_strategy_config_mixed_tier_raises() -> None:
+    """Mixed explicit/positional tier config must raise ValueError."""
+    cfg = _parallel_cfg([_member("m1", tier=1), _member("m2")])
+    with pytest.raises(ValueError, match="Mixed tier"):
+        resolve_strategy_config(cfg)
+
+
+def test_resolve_strategy_config_explicit_judge_wins() -> None:
+    """An explicitly configured judge bypasses auto-derivation."""
+    explicit = JudgeConfig(base_url="https://j/v1", api_key="jk", model="explicit-judge")
+    cfg = _parallel_cfg([_member("m1"), _member("m2")], judge=explicit)
+    out = resolve_strategy_config(cfg)
+    assert out.judge.model == "explicit-judge"
+
+
+def test_resolve_strategy_config_noop_for_panel() -> None:
+    """PANEL strategy: resolve_strategy_config returns cfg unchanged."""
+    cfg = OpenFusionConfig(strategy=Strategy.PANEL, panel=[_member("m1")])
+    out = resolve_strategy_config(cfg)
+    assert out.judge is None

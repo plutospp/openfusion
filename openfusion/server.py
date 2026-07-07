@@ -26,6 +26,7 @@ from starlette.background import BackgroundTask
 
 from openfusion.config import (
     _PRESETS,
+    FUSION_MODEL_STRATEGIES,
     OPENROUTER_BASE_URL,
     Aggregator,
     LimitsConfig,
@@ -36,6 +37,7 @@ from openfusion.config import (
     RouteModel,
     Strategy,
     load_config,
+    resolve_strategy_config,
 )
 from openfusion.cost import CostPolicy, RequestPhase
 from openfusion.errors import (
@@ -317,15 +319,21 @@ def create_app(
                 "object": "model",
                 "created": 0,
                 "owned_by": "openfusion",
-            },
-            {
-                "id": "OpenFusion 1M MoA",
-                "name": "OpenFusion 1M MoA",
-                "object": "model",
-                "created": 0,
-                "owned_by": "openfusion",
             }
         ]
+        seen: set[str] = {cfg.fusion_model_name}
+        for fusion_name in FUSION_MODEL_STRATEGIES:
+            if fusion_name not in seen:
+                seen.add(fusion_name)
+                models.append(
+                    {
+                        "id": fusion_name,
+                        "name": fusion_name,
+                        "object": "model",
+                        "created": 0,
+                        "owned_by": "openfusion",
+                    }
+                )
         pass_through = cfg.resolved_pass_through()
         models.append(
             {
@@ -339,7 +347,7 @@ def create_app(
         # the judge, the compressor, and `pass_through` is reachable through
         # the openfusion URL by addressing it directly. Surface all of them
         # so clients that call `/v1/models` can see what they can route to.
-        seen: set[str] = {pass_through.model, cfg.fusion_model_name, "OpenFusion 1M MoA"}
+        seen.add(pass_through.model)
         for member in cfg.panel:
             if member.model in seen:
                 continue
@@ -423,6 +431,8 @@ def create_app(
                 cfg = apply_overrides(cfg, override)
 
             cfg = fill_missing_keys(cfg, app.state.runtime_api_key)
+            # Auto-derive judge for PARALLEL/CASCADE when judge is omitted.
+            cfg = resolve_strategy_config(cfg)
             if is_missing_api_key(cfg):
                 raise InvalidRequestError(
                     "No upstream API key configured. Add one in the playground "
@@ -434,16 +444,22 @@ def create_app(
             policy.validate_max_tokens(body)
             stream = bool(body.get("stream", False))
 
-            wants_fusion = model in (cfg.fusion_model_name, "openfusion", "OpenFusion SingleLayer MoA", "OpenFusion 1M MoA")
+            # Detect whether this request targets a fusion model name.
+            _FUSION_ALIASES = {"openfusion", "OpenFusion SingleLayer MoA"} | set(
+                FUSION_MODEL_STRATEGIES
+            )
+            wants_fusion = model in _FUSION_ALIASES or model == cfg.fusion_model_name
             if wants_fusion:
-                # If "OpenFusion 1M MoA" is requested, override strategy to TWO_LAYER
-                # and align model/display names.
-                if model == "OpenFusion 1M MoA":
+                if model in FUSION_MODEL_STRATEGIES:
+                    # Generic map lookup: set strategy + display name, then re-derive
+                    # judge in case the map updated the strategy to PARALLEL/CASCADE.
+                    strategy = FUSION_MODEL_STRATEGIES[model]
                     cfg = cfg.model_copy(update={
-                        "strategy": Strategy.TWO_LAYER,
-                        "fusion_model_name": "OpenFusion 1M MoA",
-                        "fusion_display_name": "OpenFusion 1M MoA",
+                        "strategy": strategy,
+                        "fusion_model_name": model,
+                        "fusion_display_name": model,
                     })
+                    cfg = resolve_strategy_config(cfg)
                 else:
                     cfg = cfg.model_copy(update={"fusion_model_name": model})
             routed: PassThroughConfig | None = None
@@ -582,10 +598,8 @@ async def _pass_through(
             label="pass-through",
         )
     elif isinstance(requested_model, str) and requested_model not in (
-        config.fusion_model_name,
-        "openfusion",
-        "OpenFusion SingleLayer MoA",
-        "OpenFusion 1M MoA",
+        {config.fusion_model_name, "openfusion", "OpenFusion SingleLayer MoA"}
+        | set(FUSION_MODEL_STRATEGIES)
     ):
         # Direct address by model id. Prefer the explicit per-member config
         # (base_url, api_key, auth_type, extra_body) over the generic
