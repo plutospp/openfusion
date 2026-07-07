@@ -20,6 +20,8 @@ from openfusion.prompt_builder import extract_system_instructions, render_transc
 from openfusion.tools import apply_web_tools
 from openfusion.upstream import UpstreamClient, extract_response_usage, sanitize_upstream_body
 
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -607,6 +609,28 @@ async def gather_panel(
                 )
             )
         return responses, failures
+
+    # --- Cascade Strategy Execution Flow ---
+    # Sequential tier-ladder aggregation. Proposals run concurrently; rungs
+    # aggregate ascending by tier. The final rung is the judge synthesis
+    # (auto-derived by resolve_strategy_config), so run_cascade returns a
+    # 2-element PanelResult that the existing synthesize path fuses.
+    if config.strategy == Strategy.CASCADE:
+        from openfusion.cascade import run_cascade  # lazy: avoid circular import
+
+        return await run_cascade(
+            request_body,
+            config,
+            client,
+            cancel_event=cancel,
+            on_member=on_member,
+            run_member=run_member,
+            await_wave=_await_wave,
+            partition_outcomes=_partition_outcomes,
+            notify_deadline_failures=_notify_deadline_failures,
+            remaining_budget=_remaining_budget,
+            member_timeout=_member_timeout_for_wave,
+        )
 
     # --- Two-Layer Strategy Execution Flow ---
     if config.strategy == Strategy.TWO_LAYER:

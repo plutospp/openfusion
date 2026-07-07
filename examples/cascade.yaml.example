@@ -1,0 +1,32 @@
+# Cascade tiered fusion — proposals run concurrently, then aggregations climb
+# the tier ladder sequentially. Each rung merges the carried-forward aggregate
+# with the next tier's proposal. The top-tier model is the final judge.
+#
+# Recommended n <= 4 — wall clock scales linearly with tier count.
+# Cost: 2n - 1 calls (n proposals + n-2 rungs + 1 judge fuse).
+
+strategy: cascade
+
+panel:                       # low -> high; positional tiers (index+1)
+  - base_url: https://openrouter.ai/api/v1
+    api_key: ${OPENROUTER_API_KEY}
+    model: openai/gpt-4o-mini
+  - base_url: https://openrouter.ai/api/v1
+    api_key: ${OPENROUTER_API_KEY}
+    model: deepseek/deepseek-v4-pro
+  - base_url: https://openrouter.ai/api/v1
+    api_key: ${OPENROUTER_API_KEY}
+    model: anthropic/claude-sonnet-4
+  - base_url: https://openrouter.ai/api/v1
+    api_key: ${OPENROUTER_API_KEY}
+    model: x-ai/grok-4
+
+# judge omitted -> auto-derived: grok-4 (highest tier, positional index 4)
+
+timeouts:
+  member_seconds: 120
+  judge_seconds: 120
+  total_seconds: 300
+
+gateway:
+  api_keys: []

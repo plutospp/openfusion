@@ -660,6 +660,18 @@ def resolve_strategy_config(cfg: OpenFusionConfig) -> OpenFusionConfig:
     - Ties on the top tier: first-listed member wins (deterministic).
     - Returns cfg unchanged for all other strategies.
     """
+    if cfg.strategy == Strategy.CASCADE:
+        if len(cfg.panel) < 2:
+            raise ValueError(
+                "Cascade strategy requires at least 2 panel members "
+                "(need a ladder), but only "
+                f"{len(cfg.panel)} configured."
+            )
+        if cfg.aggregator != Aggregator.JUDGE:
+            raise ValueError(
+                "Cascade strategy requires aggregator: judge "
+                "(vote/ranked have no meaning for the final rung)."
+            )
     if cfg.strategy not in (Strategy.PARALLEL, Strategy.CASCADE):
         return cfg
     if cfg.judge is not None:
