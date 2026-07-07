@@ -473,6 +473,26 @@ def extract_response_usage(payload: dict[str, Any]) -> dict[str, float] | None:
     return result or None
 
 
+def sanitize_upstream_body(body: dict[str, Any], *, streaming: bool) -> dict[str, Any]:
+    """Strip provider-quirk fields that cause strict upstream validators to reject requests.
+
+    - Pops ``stream_options`` when *not* streaming (nemotron/NVIDIA NIM rejects this
+      field when ``stream=False``).
+    - Pops ``store`` unconditionally (Mistral strict validators reject this field).
+    - When ``max_completion_tokens`` is present, pops ``max_tokens`` (deepseek-v4/
+      BytePlus rejects requests that carry both fields simultaneously).
+
+    Mutates *body* in-place and returns it so callers can chain:
+    ``body = sanitize_upstream_body(body, streaming=False)``.
+    """
+    if not streaming:
+        body.pop("stream_options", None)
+    body.pop("store", None)
+    if "max_completion_tokens" in body:
+        body.pop("max_tokens", None)
+    return body
+
+
 def member_from_dict(
     base_url: str,
     api_key: str,

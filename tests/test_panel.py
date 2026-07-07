@@ -1098,3 +1098,45 @@ async def test_gather_panel_notifies_on_member_for_deadline_timeouts(mock_router
     # Sanity: the panel still synthesized from the survivor.
     assert len(result.responses) == 1
     assert result.responses[0].label == "fast"
+
+
+@pytest.mark.asyncio
+async def test_empty_content_becomes_member_failure(mock_router) -> None:
+    """An upstream response with empty extracted content must become a MemberFailure,
+    not a phantom MemberResponse that poisons the judge prompt."""
+    mock_router.post("https://mock.upstream/v1/chat/completions").mock(
+        side_effect=[
+            # First member: empty content (e.g. unterminated <think> block)
+            httpx.Response(
+                200,
+                json={"choices": [{"message": {"role": "assistant", "content": ""}}]},
+            ),
+            # Second member: real answer so the panel degrades rather than hard-fails
+            httpx.Response(200, json=_completion("valid answer")),
+        ]
+    )
+    config = OpenFusionConfig(
+        strategy=Strategy.PANEL,
+        panel=[
+            PanelMember(
+                base_url="https://mock.upstream/v1", api_key="k", model="m1", label="empty"
+            ),
+            PanelMember(
+                base_url="https://mock.upstream/v1", api_key="k", model="m2", label="good"
+            ),
+        ],
+        timeouts=TimeoutsConfig(member_seconds=5, judge_seconds=5, total_seconds=15),
+    )
+    client = UpstreamClient()
+    result = await gather_panel(
+        {"messages": [{"role": "user", "content": "hi"}]},
+        config,
+        client,
+    )
+    # The empty member must be recorded as a failure
+    assert len(result.responses) == 1
+    assert result.responses[0].label == "good"
+    assert len(result.failures) == 1
+    assert result.failures[0].label == "empty"
+    assert "empty" in result.failures[0].reason
+    await client.aclose()

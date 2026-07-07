@@ -18,7 +18,7 @@ from openfusion.errors import UpstreamError
 from openfusion.metrics import METRICS
 from openfusion.prompt_builder import extract_system_instructions, render_transcript
 from openfusion.tools import apply_web_tools
-from openfusion.upstream import UpstreamClient, extract_response_usage
+from openfusion.upstream import UpstreamClient, extract_response_usage, sanitize_upstream_body
 
 logger = logging.getLogger(__name__)
 
@@ -275,21 +275,9 @@ async def _call_member(
             else:
                 body[key] = value
 
-    # Defensive body cleanup for non-streaming panel calls:
-    #   1) Some upstreams (e.g. nemotron on NVIDIA NIM) reject the
-    #      `stream_options` field when `stream=False`. Strip it.
-    #   2) When both `max_tokens` and `max_completion_tokens` are present
-    #      (the newer OpenAI clients send both for compatibility), some
-    #      upstreams (e.g. deepseek-v4 on BytePlus) reject the request.
-    #      Prefer the newer `max_completion_tokens` and drop the legacy
-    #      `max_tokens` to satisfy those upstreams.
-    #   3) Some upstreams (e.g. Mistral) reject unknown fields like
-    #      `store`. Strip it to satisfy strict validators.
-    # These are safe no-ops for upstreams that don't carry the field.
-    body.pop("stream_options", None)
-    body.pop("store", None)
-    if "max_completion_tokens" in body:
-        body.pop("max_tokens", None)
+    # Defensive body cleanup for non-streaming panel calls — see sanitize_upstream_body
+    # in upstream.py for the per-field rationale.
+    body = sanitize_upstream_body(body, streaming=False)
 
     deadline = asyncio.get_running_loop().time() + timeout
     attempt = 0
@@ -313,9 +301,12 @@ async def _call_member(
             )
             if not isinstance(payload, dict):
                 raise UpstreamError("Expected non-streaming upstream response")
+            content = _extract_content(payload, strip_thinking=config.strip_thinking)
+            if not content or not content.strip():
+                raise UpstreamError("empty response from panel member")
             return MemberResponse(
                 label=member.label or member.model,
-                content=_extract_content(payload, strip_thinking=config.strip_thinking),
+                content=content,
                 model=member.model,
                 usage=extract_response_usage(payload),
                 raw=payload,
@@ -934,15 +925,9 @@ async def gather_panel(
             # native tool calling or returning 422s.
             member_body.pop("tools", None)
             member_body.pop("tool_choice", None)
-            # Defensive body cleanup for non-streaming L2 calls:
-            # strip stream_options (rejected by nemotron when stream=False),
-            # prefer max_completion_tokens over legacy max_tokens
-            # (rejected by deepseek-v4 when both are present),
-            # and strip the `store` field (rejected by Mistral strict validators).
-            member_body.pop("stream_options", None)
-            member_body.pop("store", None)
-            if "max_completion_tokens" in member_body:
-                member_body.pop("max_tokens", None)
+            # Defensive body cleanup for non-streaming L2 calls — see sanitize_upstream_body
+            # in upstream.py for the per-field rationale.
+            member_body = sanitize_upstream_body(member_body, streaming=False)
             return member_body
 
         # Wave 2: Run Layer 2 models. Each L2 member gets its own body sized to

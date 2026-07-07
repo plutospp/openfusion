@@ -21,7 +21,7 @@ from openfusion.errors import UpstreamError
 from openfusion.panel import PanelResult
 from openfusion.prompt_builder import extract_system_instructions, render_transcript
 from openfusion.tools import apply_web_tools
-from openfusion.upstream import UpstreamClient, extract_response_usage
+from openfusion.upstream import UpstreamClient, extract_response_usage, sanitize_upstream_body
 
 JUDGE_SYSTEM_PROMPT = (
     "You are the synthesizer. Below are N independent answers to the same user request. "
@@ -251,13 +251,7 @@ async def synthesize(
     judge_body["stream"] = True
     if request_body.get("stream_options"):
         judge_body["stream_options"] = request_body["stream_options"]
-    # Defensive: when both `max_tokens` and `max_completion_tokens` are
-    # present, some upstreams (e.g. deepseek-v4) reject the request.
-    # Prefer the newer `max_completion_tokens` and drop the legacy one.
-    # Also strip `store` (rejected by Mistral strict validators).
-    if "max_completion_tokens" in judge_body:
-        judge_body.pop("max_tokens", None)
-    judge_body.pop("store", None)
+    judge_body = sanitize_upstream_body(judge_body, streaming=True)
     judge_body = CostPolicy(config.cost_controls).apply_token_limit(
         judge_body,
         RequestPhase.JUDGE,

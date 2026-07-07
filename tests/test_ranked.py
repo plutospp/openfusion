@@ -117,3 +117,85 @@ async def test_ranked_aggregator_end_to_end(mock_router) -> None:
     assert response.status_code == 200
     # The judge picked candidate 2 → the second panel member's answer.
     assert response.json()["choices"][0]["message"]["content"] == "ans-m2"
+
+
+def test_sanitize_upstream_body_non_streaming() -> None:
+    """Non-streaming: stream_options/store removed, max_tokens dropped when both present."""
+    from openfusion.upstream import sanitize_upstream_body
+
+    body = {
+        "stream_options": {"include_usage": True},
+        "store": True,
+        "max_tokens": 100,
+        "max_completion_tokens": 200,
+        "messages": [],
+    }
+    result = sanitize_upstream_body(body, streaming=False)
+    assert "stream_options" not in result
+    assert "store" not in result
+    assert "max_tokens" not in result
+    assert result["max_completion_tokens"] == 200
+
+
+def test_sanitize_upstream_body_streaming_keeps_stream_options() -> None:
+    """Streaming: stream_options kept, store removed, max_tokens dropped when both present."""
+    from openfusion.upstream import sanitize_upstream_body
+
+    body = {
+        "stream_options": {"include_usage": True},
+        "store": True,
+        "max_tokens": 100,
+        "max_completion_tokens": 200,
+    }
+    result = sanitize_upstream_body(body, streaming=True)
+    assert result["stream_options"] == {"include_usage": True}
+    assert "store" not in result
+    assert "max_tokens" not in result
+
+
+def test_sanitize_upstream_body_no_max_completion_tokens_keeps_max_tokens() -> None:
+    """When only max_tokens is present (no max_completion_tokens), it is kept."""
+    from openfusion.upstream import sanitize_upstream_body
+
+    body = {"max_tokens": 50}
+    result = sanitize_upstream_body(body, streaming=False)
+    assert result["max_tokens"] == 50
+
+
+@pytest.mark.asyncio
+async def test_pick_best_retries_on_429(mock_router) -> None:
+    """pick_best retries up to 3 attempts on HTTP 429, then succeeds."""
+    call_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        if call_count < 3:
+            return httpx.Response(
+                429,
+                json={"error": {"message": "rate limited", "type": "rate_limit_error"}},
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": "1"}}]},
+        )
+
+    mock_router.post("https://mock.upstream/v1/chat/completions").mock(side_effect=handler)
+    panel = PanelResult(
+        responses=[
+            MemberResponse(label="a", content="answer one", model="m"),
+            MemberResponse(label="b", content="answer two", model="m"),
+        ]
+    )
+    config = _config()
+    client = UpstreamClient()
+    content, meta = await pick_best(
+        {"messages": [{"role": "user", "content": "q"}]},
+        panel,
+        config,
+        client,
+        timeout=30.0,
+    )
+    assert content == "answer one"
+    assert call_count == 3  # two 429s then success
+    await client.aclose()

@@ -8,7 +8,9 @@ using a model's judgment (unlike string-matching vote).
 
 from __future__ import annotations
 
+import asyncio
 import copy
+import logging
 import re
 from typing import Any
 
@@ -17,7 +19,9 @@ from openfusion.cost import RequestPhase
 from openfusion.errors import UpstreamError
 from openfusion.panel import PanelResult
 from openfusion.prompt_builder import extract_system_instructions, render_transcript
-from openfusion.upstream import UpstreamClient
+from openfusion.upstream import UpstreamClient, sanitize_upstream_body
+
+logger = logging.getLogger(__name__)
 
 _RANK_PROMPT = (
     "You are judging candidate answers to the same request. Reply with ONLY the "
@@ -48,10 +52,18 @@ def _parse_choice(text: str, n: int) -> int:
     """Return a 0-based index from the judge's reply; default to 0 on garbage."""
     match = re.search(r"\d+", text or "")
     if not match:
+        logger.warning(
+            "ranked judge returned unparseable reply %r; defaulting to first answer", text
+        )
         return 0
     choice = int(match.group()) - 1
     if 0 <= choice < n:
         return choice
+    logger.warning(
+        "ranked judge reply %r is out of range [1, %d]; defaulting to first answer",
+        text,
+        n,
+    )
     return 0
 
 
@@ -81,14 +93,34 @@ async def pick_best(
     body.pop("model", None)
     for tool_key in ("tools", "tool_choice", "functions", "function_call"):
         body.pop(tool_key, None)
-    body["max_tokens"] = 8
+    # 64 tokens is sufficient for a single-digit rank; avoids starving reasoning
+    # models that exhaust an 8-token budget on chain-of-thought and return empty
+    # content. Use max_completion_tokens for broad provider compatibility;
+    # sanitize_upstream_body will drop legacy max_tokens if both are present.
+    body["max_completion_tokens"] = 64
     body["stream"] = False
+    body = sanitize_upstream_body(body, streaming=False)
 
-    payload = await client.chat_completion(
-        judge_member, body, stream=False, timeout=timeout, phase=RequestPhase.JUDGE
-    )
-    if not isinstance(payload, dict):
+    # 429 retry with capped backoff (3 attempts). The ranking judge can share a
+    # rate-limited endpoint with a panel member; mirrors panel._call_member pattern.
+    payload: dict[str, Any] | None = None
+    for attempt in range(3):
+        try:
+            result = await client.chat_completion(
+                judge_member, body, stream=False, timeout=timeout, phase=RequestPhase.JUDGE
+            )
+            if not isinstance(result, dict):
+                raise UpstreamError("Expected JSON ranking response")
+            payload = result
+            break
+        except UpstreamError as exc:
+            if exc.upstream_status_code == 429 and attempt < 2:
+                await asyncio.sleep(min(2 ** (attempt + 1), 8.0))
+            else:
+                raise
+    if payload is None:
         raise UpstreamError("Expected JSON ranking response")
+
     choices = payload.get("choices") or []
     text = ""
     if choices:
