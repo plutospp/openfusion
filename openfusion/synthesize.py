@@ -19,6 +19,7 @@ from openfusion.config import JudgeConfig, JudgeTransport, OpenFusionConfig
 from openfusion.cost import CostPolicy, RequestPhase
 from openfusion.errors import UpstreamError
 from openfusion.panel import PanelResult
+from openfusion.prompt_builder import extract_system_instructions, render_transcript
 from openfusion.tools import apply_web_tools
 from openfusion.upstream import UpstreamClient, extract_response_usage
 
@@ -132,19 +133,19 @@ def build_judge_messages(
     capped = _truncate_panel_responses(labeled_blocks, judge.max_panel_tokens)
     panel_text = "\n\n".join(f"### {label}\n{content}" for label, content in capped)
 
-    user_messages = [message for message in original_messages if message.get("role") != "system"]
-    original_user_text = "\n".join(
-        str(message.get("content", "")) for message in user_messages if message.get("content")
-    )
+    transcript = render_transcript(original_messages)
+    system_text = extract_system_instructions(original_messages)
 
     tool_block = _format_tool_schemas(client_tools)
 
-    judge_user_prompt = (
-        f"Original user request:\n{original_user_text}\n\n"
-        f"Panel answers:\n{panel_text}"
-    )
+    judge_user_prompt = f"Original conversation:\n{transcript}"
+    if system_text:
+        judge_user_prompt += (
+            "\n\n### Original system instructions (must be honored)\n" + system_text
+        )
+    judge_user_prompt += f"\n\nPanel answers:\n{panel_text}"
     if tool_block:
-        judge_user_prompt = judge_user_prompt + "\n\n" + tool_block
+        judge_user_prompt += "\n\n" + tool_block
 
     return [
         {"role": "system", "content": JUDGE_SYSTEM_PROMPT},

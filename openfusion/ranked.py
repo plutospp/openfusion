@@ -16,6 +16,7 @@ from openfusion.config import OpenFusionConfig
 from openfusion.cost import RequestPhase
 from openfusion.errors import UpstreamError
 from openfusion.panel import PanelResult
+from openfusion.prompt_builder import extract_system_instructions, render_transcript
 from openfusion.upstream import UpstreamClient
 
 _RANK_PROMPT = (
@@ -25,11 +26,6 @@ _RANK_PROMPT = (
 )
 
 
-def _original_user_text(messages: list[dict[str, Any]]) -> str:
-    user_messages = [m for m in messages if m.get("role") != "system"]
-    return "\n".join(str(m.get("content", "")) for m in user_messages if m.get("content"))
-
-
 def build_ranking_messages(
     original_messages: list[dict[str, Any]],
     panel: PanelResult,
@@ -37,11 +33,14 @@ def build_ranking_messages(
     blocks = "\n\n".join(
         f"[{i + 1}] {response.content}" for i, response in enumerate(panel.responses)
     )
-    prompt = (
-        f"{_RANK_PROMPT}\n\n"
-        f"Request:\n{_original_user_text(original_messages)}\n\n"
-        f"Candidate answers:\n{blocks}"
-    )
+    transcript = render_transcript(original_messages)
+    system_text = extract_system_instructions(original_messages)
+
+    prompt = f"{_RANK_PROMPT}\n\nRequest:\n{transcript}"
+    if system_text:
+        prompt += "\n\n### Original system instructions (must be honored)\n" + system_text
+    prompt += f"\n\nCandidate answers:\n{blocks}"
+
     return [{"role": "system", "content": _RANK_PROMPT}, {"role": "user", "content": prompt}]
 
 

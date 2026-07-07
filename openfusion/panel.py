@@ -16,6 +16,7 @@ from openfusion.config import OpenFusionConfig, PanelMember, Strategy
 from openfusion.cost import CostPolicy, RequestPhase
 from openfusion.errors import UpstreamError
 from openfusion.metrics import METRICS
+from openfusion.prompt_builder import extract_system_instructions, render_transcript
 from openfusion.tools import apply_web_tools
 from openfusion.upstream import UpstreamClient, extract_response_usage
 
@@ -352,14 +353,13 @@ def _build_revision_messages(
     peers: list[MemberResponse],
 ) -> list[dict[str, Any]]:
     peer_text = "\n\n".join(f"### Expert {i + 1}\n{peer.content}" for i, peer in enumerate(peers))
-    user_messages = [m for m in original_messages if m.get("role") != "system"]
-    original_user_text = "\n".join(
-        str(m.get("content", "")) for m in user_messages if m.get("content")
-    )
-    prompt = (
-        f"{DEBATE_INSTRUCTION}\n\n"
-        f"Original request:\n{original_user_text}\n\n"
-        f"Your previous answer:\n{own.content}\n\n"
+    transcript = render_transcript(original_messages)
+    system_text = extract_system_instructions(original_messages)
+    prompt = f"{DEBATE_INSTRUCTION}\n\nOriginal request:\n{transcript}"
+    if system_text:
+        prompt += "\n\n### Original system instructions (must be honored)\n" + system_text
+    prompt += (
+        f"\n\nYour previous answer:\n{own.content}\n\n"
         f"Other experts' answers:\n{peer_text}"
     )
     return [{"role": "user", "content": prompt}]
@@ -724,11 +724,11 @@ async def gather_panel(
         # Build the L1 expert-answer block (shared across all L2 members).
         l1_text = "\n\n".join(f"### Expert {resp.label}\n{resp.content}" for resp in l1_responses)
         original_messages = request_body.get("messages") or []
-        user_msg = ""
-        for message in reversed(original_messages):
-            if message.get("role") == "user":
-                user_msg = str(message.get("content", ""))
-                break
+        transcript = render_transcript(original_messages)
+        system_text = extract_system_instructions(original_messages)
+        user_msg = transcript
+        if system_text:
+            user_msg += "\n\n### Original system instructions (must be honored)\n" + system_text
 
         # Static prompt template fragments. Sizes are in characters; the actual
         # per-L2 budget math uses token estimates via _CHARS_PER_TOKEN.
