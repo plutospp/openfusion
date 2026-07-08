@@ -652,3 +652,83 @@ def normalize_codex_response(
             result["usage"] = parsed_usage
     return result
 
+# ---------------------------------------------------------------------------
+# CommandCode credential parsing
+# ---------------------------------------------------------------------------
+
+_COMMANDCODE_CREDENTIAL_RECORD_KEYS = ("command-code", "commandcode")
+
+
+def _extract_commandcode_key(record: dict[str, Any]) -> str | None:
+    """Extract a bearer token from a CommandCode credential record.
+
+    Port of ``converters.ts:apiKeyFromCredentialRecord`` (lines 49-57).
+    Handles both the CC CLI format (``{"type":"api","key":"..."}``) and the
+    pi-agent OAuth format (``{"type":"oauth","access":"..."}``).
+    Falls back to ``key`` or ``access`` when ``type`` is absent.
+    """
+    cred_type = record.get("type")
+    if cred_type == "api":
+        return record.get("key") if isinstance(record.get("key"), str) else None
+    if cred_type == "oauth":
+        return record.get("access") if isinstance(record.get("access"), str) else None
+    # No explicit type — try both.
+    for field in ("key", "access"):
+        value = record.get(field)
+        if isinstance(value, str):
+            return value
+    return None
+
+
+def parse_commandcode_credentials(api_key_raw: str) -> str:
+    """Extract a bearer token from a CommandCode credential blob.
+
+    Mirrors ``parse_gemini_cli_credentials``: the ``api_key`` config field holds
+    a JSON string (typically via ``${COMMANDCODE_CREDENTIALS}`` env var) containing
+    the credential file contents.
+
+    Port of ``converters.ts:getApiKey`` (lines 59-96), file-reading branch only.
+    Supports the same credential formats the CC CLI and pi-agent write:
+
+    - ``{"apiKey": "user_..."}`` — direct ``apiKey`` field (CC CLI default)
+    - ``{"commandcode": {"type":"oauth","access":"..."}}`` — pi-agent OAuth store
+    - ``{"command-code": {"type":"api","key":"..."}}`` — CC CLI credential record
+    - ``{"commandcode": "raw-token"}``` — legacy string field
+
+    Raises ``OAuthTransportError`` if no usable token is found.
+    """
+    try:
+        creds = json.loads(api_key_raw)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise OAuthTransportError(
+            "invalid commandcode credentials: not valid JSON"
+        ) from exc
+
+    if not isinstance(creds, dict):
+        raise OAuthTransportError(
+            "invalid commandcode credentials: expected JSON object"
+        )
+
+    # Direct apiKey field — the CC CLI default format.
+    direct_key = creds.get("apiKey")
+    if isinstance(direct_key, str) and direct_key:
+        return direct_key
+
+    # Legacy: plain string field.
+    legacy = creds.get("commandcode")
+    if isinstance(legacy, str) and legacy:
+        return legacy
+
+    # Nested credential records (pi-agent OAuth store / CC CLI credential record).
+    for record_key in _COMMANDCODE_CREDENTIAL_RECORD_KEYS:
+        record = creds.get(record_key)
+        if isinstance(record, dict):
+            token = _extract_commandcode_key(record)
+            if token:
+                return token
+
+    raise OAuthTransportError(
+        "invalid commandcode credentials: no apiKey, commandcode, or "
+        "command-code field found"
+    )
+

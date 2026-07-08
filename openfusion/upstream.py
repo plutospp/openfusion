@@ -24,14 +24,22 @@ from openfusion.auth import (
     normalize_antigravity_stream_chunk,
     normalize_codex_response,
     normalize_codex_stream_chunk,
+    parse_commandcode_credentials,
     parse_gemini_cli_credentials,
     resolve_antigravity_credentials,
 )
 from openfusion.codex import (
-    get_codex_account_id,
-    codex_responses_url,
     codex_headers,
+    codex_responses_url,
+    get_codex_account_id,
     strip_codex_output_caps,
+)
+from openfusion.commandcode import (
+    CommandCodeStreamNormalizer,
+    build_commandcode_headers,
+    build_commandcode_request,
+    normalize_commandcode_response,
+    parse_commandcode_stream_line,
 )
 from openfusion.config import AuthType, PanelMember
 from openfusion.errors import UpstreamError
@@ -76,6 +84,14 @@ class UpstreamClient:
             )
         if member.auth_type == AuthType.OPENAI_CODEX_OAUTH:
             return await self._codex_dispatch(
+                member, body, stream=stream, timeout=timeout, phase=phase
+            )
+        if member.auth_type == AuthType.COMMANDCODE_OAUTH:
+            return await self._commandcode_oauth_dispatch(
+                member, body, stream=stream, timeout=timeout, phase=phase
+            )
+        if member.auth_type == AuthType.COMMAND_CODE:
+            return await self._commandcode_dispatch(
                 member, body, stream=stream, timeout=timeout, phase=phase
             )
         return await self._openai_chat_completion(
@@ -275,6 +291,128 @@ class UpstreamClient:
         )
         chunks = [chunk async for chunk in raw_stream]
         return normalize_codex_response(chunks, member.model)
+
+    async def _commandcode_dispatch(
+        self,
+        member: PanelMember,
+        body: dict[str, Any],
+        *,
+        stream: bool,
+        timeout: float | None = None,
+        phase: str | None = None,
+    ) -> dict[str, Any] | AsyncIterator[dict[str, Any]]:
+        """CommandCode ``/alpha/generate`` transport with OpenAI-format normalization."""
+        system, messages = extract_system_from_openai(body.get("messages", []))
+        payload = build_commandcode_request(
+            model=member.model,
+            messages=messages,
+            system=system,
+            tools=body.get("tools"),
+            max_tokens=body.get("max_tokens"),
+            temperature=body.get("temperature"),
+        )
+        headers = build_commandcode_headers(member.api_key)
+        url = f"{member.base_url.rstrip('/')}/alpha/generate"
+        request_timeout = httpx.Timeout(timeout) if timeout is not None else None
+        if stream:
+            raw = self._commandcode_stream(
+                url, headers, payload, request_timeout,
+                label=member.label, phase=phase,
+            )
+            return self._normalize_stream(
+                raw, CommandCodeStreamNormalizer(), member.model
+            )
+        # CC always streams upstream; aggregate for non-streaming callers —
+        # same pattern as _antigravity_dispatch / _codex_dispatch.
+        raw_stream = self._commandcode_stream(
+            url, headers, payload, request_timeout,
+            label=member.label, phase=phase,
+        )
+        chunks = [chunk async for chunk in raw_stream]
+        return normalize_commandcode_response(chunks, member.model)
+
+    async def _commandcode_oauth_dispatch(
+        self,
+        member: PanelMember,
+        body: dict[str, Any],
+        *,
+        stream: bool,
+        timeout: float | None = None,
+        phase: str | None = None,
+    ) -> dict[str, Any] | AsyncIterator[dict[str, Any]]:
+        """CommandCode OAuth transport: parse credential blob → delegate to _commandcode_dispatch.
+
+        Mirrors the Antigravity pattern: ``api_key`` holds a JSON credential blob
+        (from ``${COMMANDCODE_CREDENTIALS}`` env var). Parse it to extract the
+        bearer token, then delegate to the plain ``_commandcode_dispatch`` which
+        builds the CC envelope and sends it to ``/alpha/generate``.
+        """
+        try:
+            api_key = parse_commandcode_credentials(member.api_key)
+        except OAuthTransportError as exc:
+            raise UpstreamError(str(exc)) from exc
+        resolved = PanelMember(
+            base_url=member.base_url,
+            api_key=api_key,
+            model=member.model,
+            label=member.label,
+            auth_type=AuthType.API_KEY,
+            extra_body=member.extra_body,
+            max_input_tokens=member.max_input_tokens,
+        )
+        return await self._commandcode_dispatch(
+            resolved, body, stream=stream, timeout=timeout, phase=phase
+        )
+
+    async def _commandcode_stream(
+        self,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        timeout: httpx.Timeout | None,
+        *,
+        label: str | None,
+        phase: str | None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """POST to ``/alpha/generate`` and yield parsed CC events.
+
+        Cannot reuse ``_stream_chat_completion``: that reader requires
+        ``data:``-prefixed SSE lines with a ``[DONE]`` terminator, while CC emits
+        newline-delimited JSON with an optional ``data:`` prefix and no terminator.
+        Mirrors ``_stream_chat_completion``'s logging/metrics but parses via
+        ``parse_commandcode_stream_line``.
+        """
+        started = time.perf_counter()
+        status_code: int | None = None
+        chunks = 0
+        model = str(payload.get("params", {}).get("model"))
+        async with self._client.stream(
+            "POST", url, headers=headers, json=payload, timeout=timeout,
+        ) as response:
+            status_code = response.status_code
+            if response.status_code >= 400:
+                resp_body = await response.aread()
+                self._log_request(
+                    phase=phase, label=label, model=model, stream=True,
+                    status_code=response.status_code,
+                    latency_ms=int((time.perf_counter() - started) * 1000),
+                    level=logging.WARNING,
+                )
+                raise self._build_upstream_error(response.status_code, resp_body)
+            try:
+                async for line in response.aiter_lines():
+                    event = parse_commandcode_stream_line(line)
+                    if event is None:
+                        continue
+                    chunks += 1
+                    yield event
+            finally:
+                self._log_request(
+                    phase=phase, label=label, model=model, stream=True,
+                    status_code=status_code,
+                    latency_ms=int((time.perf_counter() - started) * 1000),
+                    chunks=chunks,
+                )
 
     async def _normalize_stream(
         self,

@@ -91,6 +91,8 @@ class AuthType(StrEnum):
     ANTHROPIC_OAUTH = "anthropic_oauth"
     ANTIGRAVITY_OAUTH = "antigravity_oauth"
     OPENAI_CODEX_OAUTH = "openai_codex_oauth"
+    COMMAND_CODE = "command_code"
+    COMMANDCODE_OAUTH = "commandcode_oauth"
 
 class AnthropicAuthConfig(BaseModel):
     access_token: str | None = None

@@ -170,14 +170,37 @@ def test_actual_openfusion_config(monkeypatch: pytest.MonkeyPatch) -> None:
     ]
     for var in required_vars:
         monkeypatch.setenv(var, "mock-secret-key-value")
-
+    # COMMANDCODE_CREDENTIALS is a JSON blob (auth.json contents) — the simple
+    # mock-secret-key-value for the other vars would fail parse_commandcode_credentials
+    # (which needs valid JSON to extract the apiKey). Override AFTER the loop.
+    monkeypatch.setenv(
+        "COMMANDCODE_CREDENTIALS", '{"apiKey":"mock-cc-key","userId":"mock-uid"}'
+    )
     config = load_config(Path("openfusion.yaml"))
     assert config.strategy == Strategy.PANEL
     assert len(config.panel) == 10
     labels = [m.label for m in config.panel]
     assert "codex" not in labels
+
     assert config.judge is not None
-    assert config.judge.model == "glm-5.2"
+    assert config.judge.model == "claude-sonnet-5"
+    assert config.judge.transport == JudgeTransport.ANTHROPIC
+    # Two-layer 1M MoA structure
+    # Two-layer 1M MoA structure: L1 = 1M-context models, L2 = refiner models
+    # (2 CommandCode via commandcode_oauth + 1 ZAI).
+    assert [m.model for m in config.layer1_panel] == ["gemini-3.5-flash", "MiniMax-M3"]
+    assert [m.model for m in config.layer2_panel] == [
+        "glm-5.2",
+        "deepseek/deepseek-v4-pro",
+        "xiaomi/mimo-v2.5-pro",
+    ]
+    # The two CC L2 members must use the commandcode_oauth transport.
+    cc_l2 = [m for m in config.layer2_panel if "deepseek" in m.model or "xiaomi" in m.model]
+    assert all(m.auth_type == AuthType.COMMANDCODE_OAUTH for m in cc_l2)
+    # All active models have 1M context → no compressor needed; panel.py
+    # would fall back to mechanical truncation otherwise.
+    assert config.compressor is None
+    assert all(m.max_input_tokens == 1048576 for m in config.layer2_panel)
 
 
 
