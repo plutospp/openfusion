@@ -357,6 +357,22 @@ class AnalysisConfig(BaseModel):
     emit: bool = False
 
 
+class TraceConfig(BaseModel):
+    """Structured per-request fusion trace (adopted from opensquilla's
+    ensemble_trace / model_usage_breakdown).
+
+    When enabled, streaming responses emit an SSE ``trace`` event and
+    non-streaming responses carry a ``fusion_trace`` key: per-member outcome,
+    latency, usage, failure reasons, judge usage, and (vote/ranked) selection
+    metadata. ``include_content`` additionally embeds each member's truncated
+    answer text — off by default because it can be large.
+    """
+
+    emit: bool = False
+    include_content: bool = False
+    content_max_chars: int = Field(default=2000, ge=1)
+
+
 class TimeoutsConfig(BaseModel):
     member_seconds: float = Field(default=1200.0, gt=0)
     judge_seconds: float = Field(default=1800.0, gt=0)
@@ -429,6 +445,7 @@ class OpenFusionConfig(BaseModel):
     cache: CacheConfig = Field(default_factory=CacheConfig)
     response_cache: ResponseCacheConfig = Field(default_factory=ResponseCacheConfig)
     analysis: AnalysisConfig = Field(default_factory=AnalysisConfig)
+    trace: TraceConfig = Field(default_factory=TraceConfig)
     timeouts: TimeoutsConfig = Field(default_factory=TimeoutsConfig)
     gateway: GatewayAuthConfig = Field(default_factory=GatewayAuthConfig)
     cost_controls: CostControlsConfig = Field(default_factory=CostControlsConfig)

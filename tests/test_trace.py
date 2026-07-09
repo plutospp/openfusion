@@ -5,8 +5,14 @@ from __future__ import annotations
 import pytest
 from conftest import FakeClient
 
-from openfusion.config import OpenFusionConfig, PanelMember, Strategy, TimeoutsConfig
-from openfusion.panel import gather_panel
+from openfusion.config import (
+    OpenFusionConfig,
+    PanelMember,
+    Strategy,
+    TimeoutsConfig,
+    TraceConfig,
+)
+from openfusion.panel import MemberFailure, MemberResponse, PanelResult, gather_panel
 
 _BODY = {"messages": [{"role": "user", "content": "hello"}]}
 
@@ -34,3 +40,60 @@ async def test_member_elapsed_ms_recorded() -> None:
     for response in result.responses:
         assert response.elapsed_ms is not None
         assert response.elapsed_ms >= 0
+
+
+from openfusion.stream import build_trace_payload
+
+
+def _panel_result() -> PanelResult:
+    return PanelResult(
+        responses=[
+            MemberResponse(
+                label="m-a",
+                content="answer text from a",
+                model="model-a",
+                usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                elapsed_ms=120,
+            ),
+        ],
+        failures=[
+            MemberFailure(label="m-b", reason="boom", status_code=502, elapsed_ms=80),
+        ],
+    )
+
+
+def test_trace_disabled_returns_none() -> None:
+    config = _panel_config()  # trace.emit defaults to False
+    assert build_trace_payload(_panel_result(), None, config) is None
+
+
+def test_trace_payload_shape() -> None:
+    config = _panel_config(trace=TraceConfig(emit=True))
+    payload = build_trace_payload(
+        _panel_result(),
+        {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+        config,
+        selection={"winner": 0},
+    )
+    assert payload is not None
+    assert payload["strategy"] == "panel"
+    assert payload["counts"] == {"succeeded": 1, "failed": 1}
+    (member,) = payload["members"]
+    assert member["label"] == "m-a"
+    assert member["ok"] is True
+    assert member["elapsed_ms"] == 120
+    assert "content" not in member  # include_content defaults to False
+    (failure,) = payload["failures"]
+    assert failure["reason"] == "boom"
+    assert failure["status_code"] == 502
+    assert payload["judge"]["usage"]["total_tokens"] == 150
+    assert payload["selection"] == {"winner": 0}
+
+
+def test_trace_include_content_truncates() -> None:
+    config = _panel_config(
+        trace=TraceConfig(emit=True, include_content=True, content_max_chars=6)
+    )
+    payload = build_trace_payload(_panel_result(), None, config)
+    assert payload is not None
+    assert payload["members"][0]["content"] == "answer"

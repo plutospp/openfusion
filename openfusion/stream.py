@@ -519,6 +519,59 @@ def _build_usage_payload(
     return payload
 
 
+def build_trace_payload(
+    panel: PanelResult,
+    judge_usage: dict[str, float] | None,
+    config: OpenFusionConfig,
+    *,
+    selection: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Structured fusion trace: who ran, what happened, what it cost.
+
+    Returns None unless config.trace.emit is set. `selection` carries the
+    vote/ranked winner metadata when those aggregators are in play.
+    """
+    if not config.trace.emit:
+        return None
+    members: list[dict[str, Any]] = []
+    for response in panel.responses:
+        row: dict[str, Any] = {
+            "label": response.label,
+            "model": response.model,
+            "ok": True,
+            "chars": len(response.content),
+            "elapsed_ms": response.elapsed_ms,
+            "usage": response.usage,
+        }
+        if config.trace.include_content:
+            row["content"] = response.content[: config.trace.content_max_chars]
+        members.append(row)
+    failures = [
+        {
+            "label": failure.label,
+            "ok": False,
+            "reason": failure.reason,
+            "status_code": failure.status_code,
+            "elapsed_ms": failure.elapsed_ms,
+        }
+        for failure in panel.failures
+    ]
+    payload: dict[str, Any] = {
+        "strategy": config.strategy.value,
+        "aggregator": config.aggregator.value,
+        "members": members,
+        "failures": failures,
+        "counts": {"succeeded": len(members), "failed": len(failures)},
+        "judge": {
+            "model": config.judge.model if config.judge else None,
+            "usage": judge_usage,
+        },
+    }
+    if selection is not None:
+        payload["selection"] = selection
+    return payload
+
+
 async def vote_and_stream(
     request_body: dict[str, Any],
     config: OpenFusionConfig,
