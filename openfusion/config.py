@@ -84,6 +84,7 @@ class JudgeTransport(StrEnum):
     ANTHROPIC = "anthropic"
     ANTIGRAVITY = "antigravity"
     OPENAI_CODEX_RESPONSES = "openai_codex_responses"
+    COMMANDCODE = "commandcode"
 
 
 class AuthType(StrEnum):
@@ -161,6 +162,7 @@ class JudgeConfig(BaseModel):
         JudgeTransport.ANTHROPIC: AuthType.ANTHROPIC_OAUTH,
         JudgeTransport.ANTIGRAVITY: AuthType.ANTIGRAVITY_OAUTH,
         JudgeTransport.OPENAI_CODEX_RESPONSES: AuthType.OPENAI_CODEX_OAUTH,
+        JudgeTransport.COMMANDCODE: AuthType.COMMANDCODE_OAUTH,
     }
 
     _AUTH_TO_TRANSPORT: ClassVar[dict[str, str]] = {
@@ -168,6 +170,7 @@ class JudgeConfig(BaseModel):
         AuthType.ANTHROPIC_OAUTH: JudgeTransport.ANTHROPIC,
         AuthType.ANTIGRAVITY_OAUTH: JudgeTransport.ANTIGRAVITY,
         AuthType.OPENAI_CODEX_OAUTH: JudgeTransport.OPENAI_CODEX_RESPONSES,
+        AuthType.COMMANDCODE_OAUTH: JudgeTransport.COMMANDCODE,
     }
 
     @classmethod

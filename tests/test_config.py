@@ -344,3 +344,18 @@ def test_parse_tiered_names_rejects_non_matches() -> None:
                  "OpenFusion Parallel", "gpt-4o", ""):
         assert parse_tiered_fusion_model(name) is None
 
+
+
+def test_judge_from_commandcode_member_round_trips_auth() -> None:
+    member = PanelMember(
+        base_url="https://api.commandcode.ai",
+        api_key='{"apiKey":"blob","userId":"u"}',
+        model="deepseek/deepseek-v4-pro",
+        label="deepseek",
+        auth_type=AuthType.COMMANDCODE_OAUTH,
+    )
+    judge = JudgeConfig.from_member(member)
+    assert judge.transport == JudgeTransport.COMMANDCODE
+    # as_member must restore the auth_type so UpstreamClient dispatches to the
+    # CommandCode OAuth path (credential-blob parsing) instead of plain bearer.
+    assert judge.as_member().auth_type == AuthType.COMMANDCODE_OAUTH
