@@ -15,6 +15,7 @@ from typing import Any
 
 import logging
 from fastapi import Depends, FastAPI, Header, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import (
     JSONResponse,
     PlainTextResponse,
@@ -223,6 +224,13 @@ def create_app(
         await upstream_client.aclose()
 
     app = FastAPI(title="openfusion", version="0.1.0", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origin_regex=r".*",
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
     app.state.config = app_config
     app.state.config_resolver = config_resolver
     app.state.usage_callback = usage_callback
