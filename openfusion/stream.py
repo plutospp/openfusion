@@ -481,6 +481,10 @@ async def synthesize_and_stream(
         if analysis:
             yield _sse_line("analysis", json.dumps(analysis))
 
+    trace = build_trace_payload(panel, judge_usage, config)
+    if trace:
+        yield _sse_line("trace", json.dumps(trace))
+
     usage_payload = _build_usage_payload(panel, judge_usage)
     if usage_payload:
         yield _sse_line("usage", json.dumps(usage_payload))
@@ -637,6 +641,10 @@ async def vote_and_stream(
         ),
     )
 
+    trace = build_trace_payload(panel, None, config, selection=vote_meta)
+    if trace:
+        yield _sse_line("trace", json.dumps(trace))
+
     usage_payload = _build_usage_payload(panel, None)
     if usage_payload:
         yield _sse_line("usage", json.dumps(usage_payload))
@@ -651,7 +659,7 @@ async def buffer_vote(
 ) -> dict[str, Any]:
     """Non-streaming majority vote over the panel."""
     panel = await gather_panel(request_body, config, client)
-    content, _ = majority_vote(panel)
+    content, vote_meta = majority_vote(panel)
 
     response: dict[str, Any] = {
         "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
@@ -669,6 +677,9 @@ async def buffer_vote(
     panel_usage = panel.usage_total
     if panel_usage:
         response["usage"] = panel_usage
+    trace = build_trace_payload(panel, None, config, selection=vote_meta)
+    if trace:
+        response["fusion_trace"] = trace
     return response
 
 
@@ -736,6 +747,9 @@ async def buffer_synthesis(
             response["analysis"] = analysis
     if usage_payload and usage_payload.get("total"):
         response["usage"] = usage_payload["total"]
+    trace = build_trace_payload(panel, judge_usage, config)
+    if trace:
+        response["fusion_trace"] = trace
     return response
 
 
@@ -803,6 +817,10 @@ async def ranked_and_stream(
             _chunk(chunk_id=chunk_id, created=created, model=model, delta={}, finish_reason="stop")
         ),
     )
+    trace = build_trace_payload(panel, None, config, selection=meta)
+    if trace:
+        yield _sse_line("trace", json.dumps(trace))
+
     usage_payload = _build_usage_payload(panel, None)
     if usage_payload:
         yield _sse_line("usage", json.dumps(usage_payload))
@@ -816,7 +834,7 @@ async def buffer_ranked(
 ) -> dict[str, Any]:
     """Non-streaming ranked-choice selection."""
     panel = await gather_panel(request_body, config, client)
-    content, _ = await pick_best(
+    content, meta = await pick_best(
         request_body, panel, config, client, timeout=config.timeouts.judge_seconds
     )
     response: dict[str, Any] = {
@@ -835,4 +853,7 @@ async def buffer_ranked(
     panel_usage = panel.usage_total
     if panel_usage:
         response["usage"] = panel_usage
+    trace = build_trace_payload(panel, None, config, selection=meta)
+    if trace:
+        response["fusion_trace"] = trace
     return response

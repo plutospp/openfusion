@@ -97,3 +97,24 @@ def test_trace_include_content_truncates() -> None:
     payload = build_trace_payload(_panel_result(), None, config)
     assert payload is not None
     assert payload["members"][0]["content"] == "answer"
+
+
+from openfusion.stream import buffer_vote
+
+
+@pytest.mark.asyncio
+async def test_buffer_vote_attaches_fusion_trace() -> None:
+    client = FakeClient()
+    config = _panel_config(trace=TraceConfig(emit=True))
+    response = await buffer_vote(dict(_BODY), config, client)
+    trace = response["fusion_trace"]
+    assert trace["counts"] == {"succeeded": 2, "failed": 0}
+    assert trace["selection"]["members"] == 2
+    assert {m["label"] for m in trace["members"]} == {"m-a", "m-b"}
+
+
+@pytest.mark.asyncio
+async def test_buffer_vote_omits_trace_by_default() -> None:
+    client = FakeClient()
+    response = await buffer_vote(dict(_BODY), _panel_config(), client)
+    assert "fusion_trace" not in response
