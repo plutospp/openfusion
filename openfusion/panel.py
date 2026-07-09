@@ -60,6 +60,7 @@ class MemberResponse:
     model: str
     usage: dict[str, float] | None = None
     raw: dict[str, Any] | None = None
+    elapsed_ms: int | None = None
 
 
 @dataclass
@@ -67,6 +68,7 @@ class MemberFailure:
     label: str
     reason: str
     status_code: int | None = None
+    elapsed_ms: int | None = None
 
 
 @dataclass
@@ -445,6 +447,7 @@ async def gather_panel(
         m_config: OpenFusionConfig,
     ) -> MemberResponse | MemberFailure:
         label = member.label or member.model
+        started = asyncio.get_running_loop().time()
         outcome: MemberResponse | MemberFailure
         try:
             outcome = await _call_member(
@@ -468,6 +471,7 @@ async def gather_panel(
             )
         except Exception as exc:  # noqa: BLE001 - degrade per member
             outcome = MemberFailure(label=label, reason=str(exc))
+        outcome.elapsed_ms = int((asyncio.get_running_loop().time() - started) * 1000)
         if on_member is not None:
             ok = isinstance(outcome, MemberResponse)
             content = outcome.content if isinstance(outcome, MemberResponse) else ""
