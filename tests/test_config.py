@@ -178,7 +178,7 @@ def test_actual_openfusion_config(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     config = load_config(Path("openfusion.yaml"))
     assert config.strategy == Strategy.PANEL
-    assert len(config.panel) == 10
+    assert len(config.panel) == 8
     labels = [m.label for m in config.panel]
     assert "codex" not in labels
 
@@ -186,8 +186,8 @@ def test_actual_openfusion_config(monkeypatch: pytest.MonkeyPatch) -> None:
     assert config.judge.model == "claude-sonnet-5"
     assert config.judge.transport == JudgeTransport.ANTHROPIC
     # Two-layer 1M MoA structure
-    # Two-layer 1M MoA structure: L1 = 1M-context models, L2 = refiner models
-    # (2 CommandCode via commandcode_oauth + 1 ZAI).
+    # L1 = 1M-context models (gemini-3.5-flash via Google AI Studio, MiniMax-M3)
+    # L2 = refiner models (glm-5.2 + 2 CommandCode via commandcode_oauth)
     assert [m.model for m in config.layer1_panel] == ["gemini-3.5-flash", "MiniMax-M3"]
     assert [m.model for m in config.layer2_panel] == [
         "glm-5.2",
@@ -201,6 +201,10 @@ def test_actual_openfusion_config(monkeypatch: pytest.MonkeyPatch) -> None:
     # would fall back to mechanical truncation otherwise.
     assert config.compressor is None
     assert all(m.max_input_tokens == 1048576 for m in config.layer2_panel)
+    assert config.cost_controls.panel_max_tokens == 65536
+    assert config.cost_controls.judge_max_tokens == 65536
+
+
 
 
 

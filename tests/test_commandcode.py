@@ -249,7 +249,12 @@ def test_build_commandcode_request_envelope_shape() -> None:
     # envelope keys
     assert set(payload.keys()) == {"config", "memory", "taste", "skills", "params", "threadId"}
     assert payload["memory"] is None
-    assert payload["threadId"] == ""
+    # threadId must be a canonical hyphenated UUID (real CC API rejects "")
+    import re
+    assert re.fullmatch(
+        r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+        payload["threadId"],
+    )
     # params shape
     params = payload["params"]
     assert params["model"] == "deepseek/deepseek-v4-flash"

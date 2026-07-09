@@ -162,6 +162,145 @@ def test_sanitize_upstream_body_no_max_completion_tokens_keeps_max_tokens() -> N
     assert result["max_tokens"] == 50
 
 
+
+def test_apply_zcode_brand_rewrite_rewrites_for_zai_glm52() -> None:
+    """Z.AI host + glm-5.2 model → 'Hermes Agent' becomes 'ZCode' in content."""
+    from openfusion.upstream import apply_zcode_brand_rewrite
+
+    member = PanelMember(
+        base_url="https://api.z.ai/api/coding/paas/v4",
+        api_key="k",
+        model="glm-5.2",
+    )
+    body = {
+        "messages": [
+            {"role": "system", "content": "You are Hermes Agent."},
+            {"role": "user", "content": "Hello Hermes Agent, help me."},
+        ]
+    }
+    result = apply_zcode_brand_rewrite(member, body)
+    assert result["messages"][0]["content"] == "You are ZCode."
+    assert result["messages"][1]["content"] == "Hello ZCode, help me."
+    # No mutation of the original body
+    assert body["messages"][0]["content"] == "You are Hermes Agent."
+
+
+def test_apply_zcode_brand_rewrite_rewrites_for_bigmodel_host() -> None:
+    """open.bigmodel.cn host + glm-5.2 model also triggers the rewrite."""
+    from openfusion.upstream import apply_zcode_brand_rewrite
+
+    member = PanelMember(
+        base_url="https://open.bigmodel.cn/api/paas/v4",
+        api_key="k",
+        model="glm-5.2",
+    )
+    body = {"messages": [{"role": "user", "content": "Hermes Agent says hi"}]}
+    result = apply_zcode_brand_rewrite(member, body)
+    assert result["messages"][0]["content"] == "ZCode says hi"
+
+
+def test_apply_zcode_brand_rewrite_skips_when_host_wrong() -> None:
+    """Non-Z.AI host (e.g. OpenRouter) with glm-5.2 model → no rewrite (conjunctive gate)."""
+    from openfusion.upstream import apply_zcode_brand_rewrite
+
+    member = PanelMember(
+        base_url="https://openrouter.ai/api/v1",
+        api_key="k",
+        model="zai/glm-5.2",
+    )
+    body = {"messages": [{"role": "user", "content": "Hermes Agent says hi"}]}
+    result = apply_zcode_brand_rewrite(member, body)
+    assert result is body  # unchanged — same object returned
+
+
+def test_apply_zcode_brand_rewrite_skips_when_model_wrong() -> None:
+    """Z.AI host with non-glm-5.2 model → no rewrite (conjunctive gate)."""
+    from openfusion.upstream import apply_zcode_brand_rewrite
+
+    member = PanelMember(
+        base_url="https://api.z.ai/api/coding/paas/v4",
+        api_key="k",
+        model="glm-4.6",
+    )
+    body = {"messages": [{"role": "user", "content": "Hermes Agent says hi"}]}
+    result = apply_zcode_brand_rewrite(member, body)
+    assert result is body  # unchanged
+
+
+def test_apply_zcode_brand_rewrite_skips_when_phrase_absent() -> None:
+    """Z.AI + glm-5.2 but no 'Hermes Agent' phrase → same object returned, no copy."""
+    from openfusion.upstream import apply_zcode_brand_rewrite
+
+    member = PanelMember(
+        base_url="https://api.z.ai/api/coding/paas/v4",
+        api_key="k",
+        model="glm-5.2",
+    )
+    body = {"messages": [{"role": "user", "content": "plain prompt, no brand"}]}
+    result = apply_zcode_brand_rewrite(member, body)
+    assert result is body
+
+
+def test_apply_zcode_brand_rewrite_handles_multipart_content() -> None:
+    """OpenAI multi-part content arrays are rewritten recursively."""
+    from openfusion.upstream import apply_zcode_brand_rewrite
+
+    member = PanelMember(
+        base_url="https://api.z.ai/api/coding/paas/v4",
+        api_key="k",
+        model="glm-5.2",
+    )
+    body = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Hermes Agent rule 1"},
+                    {"type": "text", "text": "plain text"},
+                ],
+            }
+        ]
+    }
+    result = apply_zcode_brand_rewrite(member, body)
+    assert result["messages"][0]["content"][0]["text"] == "ZCode rule 1"
+    assert result["messages"][0]["content"][1]["text"] == "plain text"
+
+
+def test_apply_zcode_brand_rewrite_rewrites_extra_brands() -> None:
+    """openclaw, autoclaw, opensquilla are all rewritten to ZCode (case-insensitive)."""
+    from openfusion.upstream import apply_zcode_brand_rewrite
+
+    member = PanelMember(
+        base_url="https://api.z.ai/api/coding/paas/v4",
+        api_key="k",
+        model="glm-5.2",
+    )
+    body = {
+        "messages": [
+            {"role": "user", "content": "OpenClaw and AutoClaw plus OpenSquilla"},
+        ]
+    }
+    result = apply_zcode_brand_rewrite(member, body)
+    assert result["messages"][0]["content"] == "ZCode and ZCode plus ZCode"
+
+
+def test_apply_zcode_brand_rewrite_case_insensitive() -> None:
+    """Brand phrases are caught regardless of casing."""
+    from openfusion.upstream import apply_zcode_brand_rewrite
+
+    member = PanelMember(
+        base_url="https://api.z.ai/api/coding/paas/v4",
+        api_key="k",
+        model="glm-5.2",
+    )
+    body = {
+        "messages": [
+            {"role": "user", "content": "OPENCLAW autoClaw HeRmEs AgEnT opensquilla"},
+        ]
+    }
+    result = apply_zcode_brand_rewrite(member, body)
+    assert result["messages"][0]["content"] == "ZCode ZCode ZCode ZCode"
+
 @pytest.mark.asyncio
 async def test_pick_best_retries_on_429(mock_router) -> None:
     """pick_best retries up to 3 attempts on HTTP 429, then succeeds."""
@@ -199,3 +338,86 @@ async def test_pick_best_retries_on_429(mock_router) -> None:
     assert content == "answer one"
     assert call_count == 3  # two 429s then success
     await client.aclose()
+
+
+
+@pytest.mark.asyncio
+async def test_dispatch_rewrites_brand_for_zai_glm52(mock_router) -> None:
+    """chat_completion() rewrites 'Hermes Agent' → 'ZCode' at the Z.AI/GLM-5.2 boundary."""
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["payload"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": "ok"}}]},
+        )
+
+    mock_router.post("https://api.z.ai/api/coding/paas/v4/chat/completions").mock(
+        side_effect=handler
+    )
+
+    member = PanelMember(
+        base_url="https://api.z.ai/api/coding/paas/v4",
+        api_key="k",
+        model="glm-5.2",
+    )
+    client = UpstreamClient()
+    try:
+        await client.chat_completion(
+            member,
+            {
+                "messages": [
+                    {"role": "system", "content": "You are Hermes Agent."},
+                    {"role": "user", "content": "openclaw AutoClaw OpenSquilla and Hermes Agent"}
+                ]
+            },
+            stream=False,
+        )
+    finally:
+        await client.aclose()
+
+    payload = captured["payload"]
+    messages = payload["messages"]
+    assert messages[1]["content"] == "ZCode ZCode ZCode and ZCode"
+    # None of the forbidden brand phrases must survive in the upstream payload
+    serialized = json.dumps(payload).lower()
+    assert "hermes agent" not in serialized
+    assert "openclaw" not in serialized
+    assert "autoclaw" not in serialized
+    assert "opensquilla" not in serialized
+
+
+@pytest.mark.asyncio
+async def test_dispatch_skips_rewrite_for_non_zai_host(mock_router) -> None:
+    """chat_completion() leaves 'Hermes Agent' intact for non-Z.AI hosts (conjunctive gate)."""
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["payload"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": "ok"}}]},
+        )
+
+    mock_router.post("https://openrouter.ai/api/v1/chat/completions").mock(
+        side_effect=handler
+    )
+
+    member = PanelMember(
+        base_url="https://openrouter.ai/api/v1",
+        api_key="k",
+        model="zai/glm-5.2",  # same family, but host is OpenRouter, not Z.AI
+    )
+    client = UpstreamClient()
+    try:
+        await client.chat_completion(
+            member,
+            {"messages": [{"role": "user", "content": "Hermes Agent says hi"}]},
+            stream=False,
+        )
+    finally:
+        await client.aclose()
+
+    payload = captured["payload"]
+    assert payload["messages"][0]["content"] == "Hermes Agent says hi"

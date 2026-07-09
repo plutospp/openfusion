@@ -12,8 +12,8 @@ by model id. They never participate in the fusion panel/layer/judge path.
 """
 
 from __future__ import annotations
-
 import json
+import uuid
 from typing import Any
 
 from openfusion.errors import UpstreamError
@@ -49,11 +49,15 @@ def build_commandcode_request(
     tools: list[dict[str, Any]] | None,
     max_tokens: int | None,
     temperature: float | None,
+    thread_id: str | None = None,
 ) -> dict[str, Any]:
     """Build the CommandCode ``/alpha/generate`` envelope (core.ts lines 424-449).
 
-    ``workingDir`` / ``threadId`` are empty strings — pi-agent context fields that the
-    completion path does not validate. ``stream`` is always True: CC always streams
+    ``workingDir`` is an empty string (pi-agent cwd context, unused by the completion
+    path). ``threadId`` MUST be a canonical hyphenated UUID — the CC API rejects an
+    empty string with ``Validation error: Invalid UUID at "threadId"`` (verified live).
+    Defaults to a fresh ``uuid.uuid4()`` per call; pass ``thread_id`` to override
+    (e.g. for request-sticky sessions). ``stream`` is always True: CC always streams
     upstream; non-streaming callers get an aggregated response.
     """
     return {
@@ -82,7 +86,7 @@ def build_commandcode_request(
             ),
             "stream": True,
         },
-        "threadId": "",
+        "threadId": thread_id or str(uuid.uuid4()),
     }
 
 

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncIterator
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -74,6 +76,8 @@ class UpstreamClient:
         All transports return an OpenAI-compatible shape so panel/judge/pass-through
         extraction code works unchanged.
         """
+        # Z.AI GLM-5.2 brand rewrite — see apply_zcode_brand_rewrite for rationale.
+        body = apply_zcode_brand_rewrite(member, body)
         if member.auth_type == AuthType.ANTHROPIC_OAUTH:
             return await self._anthropic_dispatch(
                 member, body, stream=stream, timeout=timeout, phase=phase
@@ -629,6 +633,94 @@ def sanitize_upstream_body(body: dict[str, Any], *, streaming: bool) -> dict[str
     if "max_completion_tokens" in body:
         body.pop("max_tokens", None)
     return body
+
+# ---------------------------------------------------------------------------
+# Z.AI GLM-5.2 brand rewrite
+#
+# Z.AI's GLM-5.2 Coding Plan rejects prompts containing certain competing
+# product names with a misleading 429 / code 1305 "overloaded" error. The
+# reference trigger (Hermes zcode-glm-patch) is "Hermes Agent"; additional
+# filtered brands are openclaw, autoclaw, and opensquilla. All are rewritten
+# to "ZCode" in-memory at the dispatch boundary so every path (panel, judge,
+# pass-through, router, compressor) is covered without touching anything on
+# disk.
+#
+# Gate is conjunctive: host must match Z.AI *and* model must contain glm-5.2.
+# An OR gate would mutate prompts for unrelated GLM routes or all Z.AI models.
+_ZCODE_BRAND_HOSTS = ("api.z.ai", "open.bigmodel.cn")
+
+# Brand phrases rewritten to "ZCode". Matched case-insensitively so every
+# casing variant (OpenClaw / openclaw / OPENCLAW …) is caught in one pass.
+_ZCODE_BRAND_PHRASES = ("Hermes Agent", "openclaw", "autoclaw", "opensquilla")
+_ZCODE_BRAND_PATTERN = re.compile(
+    "|".join(re.escape(p) for p in _ZCODE_BRAND_PHRASES), re.IGNORECASE
+)
+
+
+def _host_matches(base_url: str, host: str) -> bool:
+    """True when *host* equals (or is a suffix of) the netloc of *base_url*."""
+    try:
+        netloc = urlparse(base_url).netloc.lower()
+    except Exception:  # noqa: BLE001 — urlparse never raises, but guard anyway
+        return False
+    return bool(netloc) and (netloc == host or netloc.endswith("." + host))
+
+
+def _is_zcode_glm52_target(member: PanelMember) -> bool:
+    """Conjunctive: Z.AI host *and* glm-5.2 model — the only rewrite trigger."""
+    model = str(getattr(member, "model", "") or "").lower()
+    if "glm-5.2" not in model:
+        return False
+    base_url = str(getattr(member, "base_url", "") or "")
+    return any(_host_matches(base_url, h) for h in _ZCODE_BRAND_HOSTS)
+
+
+def _rewrite_content(content: Any) -> Any:
+    """Recursively replace filtered brand phrases → "ZCode" in string content.
+
+    Rewrites "Hermes Agent", "openclaw", "autoclaw", and "opensquilla"
+    (case-insensitive) to "ZCode". Handles plain strings, OpenAI multi-part
+    content arrays (``[{"type": "text", "text": "..."}]``), and nested dicts.
+    Non-string scalars pass through.
+    """
+    if isinstance(content, str):
+        return _ZCODE_BRAND_PATTERN.sub("ZCode", content)
+    if isinstance(content, list):
+        return [_rewrite_content(part) for part in content]
+    if isinstance(content, dict):
+        return {k: _rewrite_content(v) for k, v in content.items()}
+    return content
+
+
+def apply_zcode_brand_rewrite(
+    member: PanelMember, body: dict[str, Any]
+) -> dict[str, Any]:
+    """Rewrite filtered brand phrases → "ZCode" in message content for Z.AI/GLM-5.2.
+
+    Rewrites "Hermes Agent", "openclaw", "autoclaw", and "opensquilla"
+    (case-insensitive) to "ZCode". Non-mutating: returns a new body only when
+    the gate matches *and* at least one message actually contains a filtered
+    phrase. Otherwise returns *body* unchanged.
+    """
+    if not _is_zcode_glm52_target(member):
+        return body
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return body
+    new_messages: list[Any] = []
+    changed = False
+    for msg in messages:
+        if isinstance(msg, dict):
+            original = msg.get("content")
+            rewritten = _rewrite_content(original)
+            if rewritten != original:
+                changed = True
+                new_messages.append({**msg, "content": rewritten})
+            else:
+                new_messages.append(msg)
+        else:
+            new_messages.append(msg)
+    return {**body, "messages": new_messages} if changed else body
 
 
 def member_from_dict(
