@@ -1063,9 +1063,9 @@ Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>"
 
 ## Final verification
 
-- [ ] Full suite: `python -m pytest tests/ -q` — all green.
-- [ ] Grep for leftovers: no `TODO`/`FIXME` introduced by these tasks.
-- [ ] Defaults audit: `OpenFusionConfig()` round-trips with `quorum.min_members == 0`, `router.adaptive_panel is False`, `trace.emit is False` — a config file from before this branch behaves identically.
+- [x] Full suite: `python -m pytest tests/ -q` — all green (327 passed, 1 skipped; verified in review 2026-07-09).
+- [x] Grep for leftovers: no `TODO`/`FIXME` introduced by these tasks.
+- [x] Defaults audit: `OpenFusionConfig()` round-trips with `quorum.min_members == 0`, `router.adaptive_panel is False`, `trace.emit is False` — a config file from before this branch behaves identically (covered by test_quorum_defaults_disabled, test_adaptive_size_disabled_returns_full_panel, test_trace_disabled_returns_none).
 
 ## Explicitly out of scope (YAGNI)
 
