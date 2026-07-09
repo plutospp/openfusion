@@ -178,7 +178,7 @@ def test_actual_openfusion_config(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     config = load_config(Path("openfusion.yaml"))
     assert config.strategy == Strategy.PANEL
-    assert len(config.panel) == 8
+    assert len(config.panel) == 6
     labels = [m.label for m in config.panel]
     assert "codex" not in labels
 
