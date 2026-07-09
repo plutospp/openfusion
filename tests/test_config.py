@@ -16,6 +16,7 @@ from openfusion.config import (
     PanelMember,
     Strategy,
     load_config,
+    parse_tiered_fusion_model,
     resolve_strategy_config,
 )
 
@@ -327,3 +328,19 @@ def test_quorum_parses_from_dict() -> None:
     )
     assert cfg.quorum.min_members == 2
     assert cfg.quorum.grace_seconds == 5.0
+
+
+def test_parse_tiered_names() -> None:
+    assert parse_tiered_fusion_model("parallel3") == (Strategy.PARALLEL, 3)
+    assert parse_tiered_fusion_model("cascade1") == (Strategy.CASCADE, 1)
+    assert parse_tiered_fusion_model("PARALLEL2") == (Strategy.PARALLEL, 2)
+    assert parse_tiered_fusion_model("Cascade10") == (Strategy.CASCADE, 10)
+    # Range validation is apply_tiered_fusion's job — parse still accepts 0.
+    assert parse_tiered_fusion_model("parallel0") == (Strategy.PARALLEL, 0)
+
+
+def test_parse_tiered_names_rejects_non_matches() -> None:
+    for name in ("parallel", "cascade", "parallel1x", "x-cascade2", "openfusion",
+                 "OpenFusion Parallel", "gpt-4o", ""):
+        assert parse_tiered_fusion_model(name) is None
+

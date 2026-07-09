@@ -693,6 +693,27 @@ FUSION_MODEL_STRATEGIES: dict[str, Strategy] = {
 }
 
 
+# Tiered fusion names: parallelN / cascadeN run the strategy over panel tiers
+# 0..N (0-indexed; config order unless explicit `tier` fields) with the tier-N
+# member as judge / final rung. Recognized case-insensitively.
+_TIERED_FUSION_RE = re.compile(r"^(parallel|cascade)(\d+)$", re.IGNORECASE)
+
+
+def parse_tiered_fusion_model(name: Any) -> tuple[Strategy, int] | None:
+    """Return (strategy, top_tier) for 'parallelN'/'cascadeN', else None.
+
+    top_tier is the 0-indexed top of the ladder; range validation against the
+    configured panel happens in apply_tiered_fusion, not here.
+    """
+    match = _TIERED_FUSION_RE.match(str(name or "").strip())
+    if not match:
+        return None
+    strategy = (
+        Strategy.PARALLEL if match.group(1).lower() == "parallel" else Strategy.CASCADE
+    )
+    return strategy, int(match.group(2))
+
+
 def resolve_strategy_config(cfg: OpenFusionConfig) -> OpenFusionConfig:
     """Auto-derive judge from the highest-tier panel member for PARALLEL/CASCADE.
 
