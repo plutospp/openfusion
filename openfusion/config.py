@@ -320,7 +320,9 @@ class QuorumConfig(BaseModel):
     and recorded as failures. 0 disables quorum (wait for every member — the
     default, preserving existing behavior). Purely a latency optimization:
     the all-members-failed error path is unchanged. Ignored by the two-layer
-    and cascade strategies, whose stage semantics need every member.
+    and cascade strategies, whose stage semantics need every member. With
+    Strategy.DEBATE, quorum trims the panel before debate rounds begin, so
+    debate proceeds among the quorum survivors.
     """
 
     min_members: int = Field(default=0, ge=0)
