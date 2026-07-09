@@ -100,6 +100,17 @@ class PanelResult:
         return total
 
 
+def _count_successes(done: set["asyncio.Task[Any]"]) -> int:
+    """Count wave tasks that finished with a successful MemberResponse."""
+    count = 0
+    for task in done:
+        if task.cancelled() or task.exception() is not None:
+            continue
+        if isinstance(task.result(), MemberResponse):
+            count += 1
+    return count
+
+
 def expand_layer1_members(config: OpenFusionConfig) -> list[tuple[PanelMember, dict[str, Any]]]:
     """Expand Layer 1 panel members. For Strategy.TWO_LAYER, hard-fail on any
     configured L1 member with an empty API key to enforce the 'no skip path'
@@ -488,6 +499,9 @@ async def gather_panel(
 
     async def _await_wave(
         tasks: list[asyncio.Task[Any]],
+        *,
+        quorum: int | None = None,
+        grace_seconds: float = 0.0,
     ) -> tuple[list[Any], list[asyncio.Task[Any]]]:
         """Wait for `tasks` until they finish OR the panel deadline elapses.
 
@@ -502,6 +516,14 @@ async def gather_panel(
         `pending`. Callers (judge synthesis, progress events, failure
         summaries, tests) all rely on stable, config-order iteration.
 
+        When `quorum` is set (0 < quorum < len(tasks)), the wave may return
+        early: once `quorum` tasks have SUCCEEDED (produced a MemberResponse),
+        the rest get `grace_seconds` to finish and are then cancelled with a
+        distinct reason (read by _partition_outcomes via the
+        `_openfusion_cancel_reason` task attribute — the same pattern
+        opensquilla uses for its ensemble quorum grace). Failures never count
+        toward quorum, so an unreachable quorum degrades to waiting for all.
+
         If gather_panel itself is cancelled (e.g. client disconnect), all
         spawned member tasks are cancelled and drained before the
         CancelledError propagates — otherwise in-flight HTTP retries keep
@@ -509,18 +531,47 @@ async def gather_panel(
         """
         if not tasks:
             return [], []
-        remaining = _remaining_budget()
-        done: set[asyncio.Task[Any]]
-        pending: set[asyncio.Task[Any]]
+        use_quorum = quorum is not None and 0 < quorum < len(tasks)
+        done: set[asyncio.Task[Any]] = set()
+        pending: set[asyncio.Task[Any]] = set(tasks)
         try:
-            if remaining is None:
+            if not use_quorum:
+                # timeout=None (no total budget) and timeout=remaining collapse
+                # into one call: asyncio.wait(timeout=None) waits indefinitely.
                 done, pending = await asyncio.wait(
-                    tasks, return_when=asyncio.ALL_COMPLETED
+                    tasks, timeout=_remaining_budget(), return_when=asyncio.ALL_COMPLETED
                 )
             else:
-                done, pending = await asyncio.wait(
-                    tasks, timeout=remaining, return_when=asyncio.ALL_COMPLETED
-                )
+                while pending:
+                    remaining = _remaining_budget()
+                    if remaining is not None and remaining <= 0:
+                        break
+                    just_done, pending = await asyncio.wait(
+                        pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    done |= just_done
+                    if not just_done:
+                        break  # deadline elapsed with tasks still pending
+                    if _count_successes(done) >= quorum:
+                        break
+                if pending and _count_successes(done) >= quorum:
+                    remaining = _remaining_budget()
+                    grace = (
+                        grace_seconds
+                        if remaining is None
+                        else min(grace_seconds, remaining)
+                    )
+                    just_done, pending = await asyncio.wait(
+                        pending, timeout=grace, return_when=asyncio.ALL_COMPLETED
+                    )
+                    done |= just_done
+                    for task in pending:
+                        setattr(
+                            task,
+                            "_openfusion_cancel_reason",
+                            f"cancelled after quorum of {quorum} member(s) "
+                            f"reached (grace {grace_seconds:g}s)",
+                        )
         except BaseException:
             # Client cancel (or any unexpected exception during the wait).
             # Ensure no child task outlives us: cancel every task we own,
@@ -607,7 +658,9 @@ async def gather_panel(
             failures.append(
                 MemberFailure(
                     label=label,
-                    reason="panel total timeout reached",
+                    reason=getattr(
+                        task, "_openfusion_cancel_reason", "panel total timeout reached"
+                    ),
                 )
             )
         return responses, failures
@@ -1027,7 +1080,10 @@ async def gather_panel(
         task: (member.label or member.model, member.model)
         for task, (member, _) in zip(tasks, members, strict=True)
     }
-    outcomes, pending = await _await_wave(tasks)
+    quorum = config.quorum.min_members if config.quorum.min_members > 0 else None
+    outcomes, pending = await _await_wave(
+        tasks, quorum=quorum, grace_seconds=config.quorum.grace_seconds
+    )
     await _notify_deadline_failures(pending, task_meta)
     responses, failures = _partition_outcomes(outcomes, pending)
     result = PanelResult(responses=responses, failures=failures)

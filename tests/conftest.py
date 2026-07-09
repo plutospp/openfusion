@@ -77,3 +77,25 @@ def mock_router() -> Iterator[respx.MockRouter]:
 @pytest.fixture(autouse=True)
 def _set_test_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
+
+
+
+class FakeClient:
+    """Duck-typed UpstreamClient: per-model artificial delay, canned answer.
+
+    Used by tests that drive gather_panel/stream paths directly without HTTP.
+    """
+
+    def __init__(self, delays: dict[str, float] | None = None) -> None:
+        self.delays = delays or {}
+        self.calls: list[str] = []
+
+    async def chat_completion(self, member, body, *, stream=False, timeout=None, phase=None):
+        import asyncio as _asyncio
+
+        self.calls.append(member.model)
+        await _asyncio.sleep(self.delays.get(member.model, 0.0))
+        return {
+            "choices": [{"message": {"content": f"answer from {member.model}"}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        }
