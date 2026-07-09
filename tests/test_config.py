@@ -312,3 +312,18 @@ def test_resolve_strategy_config_noop_for_panel() -> None:
     cfg = OpenFusionConfig(strategy=Strategy.PANEL, panel=[_member("m1")])
     out = resolve_strategy_config(cfg)
     assert out.judge is None
+
+
+
+def test_quorum_defaults_disabled() -> None:
+    cfg = OpenFusionConfig()
+    assert cfg.quorum.min_members == 0
+    assert cfg.quorum.grace_seconds == 0.0
+
+
+def test_quorum_parses_from_dict() -> None:
+    cfg = OpenFusionConfig.model_validate(
+        {"quorum": {"min_members": 2, "grace_seconds": 5.0}}
+    )
+    assert cfg.quorum.min_members == 2
+    assert cfg.quorum.grace_seconds == 5.0

@@ -305,6 +305,21 @@ class LimitsConfig(BaseModel):
     rate_limit_per_minute: int = Field(default=0, ge=0)
 
 
+class QuorumConfig(BaseModel):
+    """Early-exit for the single-layer panel wave (adopted from opensquilla).
+
+    When ``min_members`` > 0 and that many members have succeeded, the
+    remaining members get ``grace_seconds`` to finish before being cancelled
+    and recorded as failures. 0 disables quorum (wait for every member — the
+    default, preserving existing behavior). Purely a latency optimization:
+    the all-members-failed error path is unchanged. Ignored by the two-layer
+    and cascade strategies, whose stage semantics need every member.
+    """
+
+    min_members: int = Field(default=0, ge=0)
+    grace_seconds: float = Field(default=0.0, ge=0.0)
+
+
 class CacheConfig(BaseModel):
     """Prompt caching for the self-fusion shared prefix (provider-dependent).
 
@@ -403,6 +418,7 @@ class OpenFusionConfig(BaseModel):
     debate: DebateConfig = Field(default_factory=DebateConfig)
     router: RouterConfig = Field(default_factory=RouterConfig)
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
+    quorum: QuorumConfig = Field(default_factory=QuorumConfig)
     cache: CacheConfig = Field(default_factory=CacheConfig)
     response_cache: ResponseCacheConfig = Field(default_factory=ResponseCacheConfig)
     analysis: AnalysisConfig = Field(default_factory=AnalysisConfig)
