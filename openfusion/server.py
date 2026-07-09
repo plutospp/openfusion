@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import hmac
 import json
+import logging
 import os
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -13,7 +14,6 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-import logging
 from fastapi import Depends, FastAPI, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import (
@@ -36,7 +36,9 @@ from openfusion.config import (
     PassThroughConfig,
     ResponseCacheConfig,
     RouteModel,
+    apply_tiered_fusion,
     load_config,
+    parse_tiered_fusion_model,
     resolve_strategy_config,
 )
 from openfusion.cost import CostPolicy, RequestPhase
@@ -341,6 +343,23 @@ def create_app(
                         "owned_by": "openfusion",
                     }
                 )
+        # Tiered fusion names: parallelN / cascadeN run PARALLEL / CASCADE over
+        # panel tiers 0..N with the tier-N member as judge. Valid N: 1..len-1.
+        for prefix in ("parallel", "cascade"):
+            for top_tier in range(1, len(cfg.panel)):
+                tiered_name = f"{prefix}{top_tier}"
+                if tiered_name in seen:
+                    continue
+                seen.add(tiered_name)
+                models.append(
+                    {
+                        "id": tiered_name,
+                        "name": tiered_name,
+                        "object": "model",
+                        "created": 0,
+                        "owned_by": "openfusion",
+                    }
+                )
         pass_through = cfg.resolved_pass_through()
         models.append(
             {
@@ -453,9 +472,24 @@ def create_app(
             _FUSION_ALIASES = {"openfusion", "OpenFusion SingleLayer MoA"} | set(
                 FUSION_MODEL_STRATEGIES
             )
-            wants_fusion = model in _FUSION_ALIASES or model == cfg.fusion_model_name
+            tiered = parse_tiered_fusion_model(model)
+            wants_fusion = (
+                model in _FUSION_ALIASES
+                or model == cfg.fusion_model_name
+                or tiered is not None
+            )
             if wants_fusion:
-                if model in FUSION_MODEL_STRATEGIES:
+                if tiered is not None:
+                    # parallelN / cascadeN: trim the panel to tiers 0..N and
+                    # force the tier-N member as judge. ValueError (bad N,
+                    # mixed tiers, empty panel) → 400, same contract as
+                    # resolve_strategy_config below.
+                    tiered_strategy, top_tier = tiered
+                    try:
+                        cfg = apply_tiered_fusion(cfg, tiered_strategy, top_tier, model)
+                    except ValueError as exc:
+                        raise InvalidRequestError(str(exc)) from exc
+                elif model in FUSION_MODEL_STRATEGIES:
                     # Generic map lookup: set strategy + display name.
                     strategy = FUSION_MODEL_STRATEGIES[model]
                     cfg = cfg.model_copy(update={
@@ -611,9 +645,14 @@ async def _pass_through(
             model=override.model,
             label="pass-through",
         )
-    elif isinstance(requested_model, str) and requested_model not in (
-        {config.fusion_model_name, "openfusion", "OpenFusion SingleLayer MoA"}
-        | set(FUSION_MODEL_STRATEGIES)
+    elif (
+        isinstance(requested_model, str)
+        and requested_model
+        not in (
+            {config.fusion_model_name, "openfusion", "OpenFusion SingleLayer MoA"}
+            | set(FUSION_MODEL_STRATEGIES)
+        )
+        and parse_tiered_fusion_model(requested_model) is None
     ):
         # Direct address by model id. Prefer the explicit per-member config
         # (base_url, api_key, auth_type, extra_body) over the generic
