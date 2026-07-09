@@ -7,14 +7,15 @@ from pathlib import Path
 import pytest
 
 from openfusion.config import (
+    FUSION_MODEL_STRATEGIES,
     Aggregator,
     AuthType,
-    FUSION_MODEL_STRATEGIES,
     JudgeConfig,
     JudgeTransport,
     OpenFusionConfig,
     PanelMember,
     Strategy,
+    apply_tiered_fusion,
     load_config,
     parse_tiered_fusion_model,
     resolve_strategy_config,
@@ -113,9 +114,7 @@ def test_budget_preset_expands_panel_judge_and_tools(
     assert config.resolved_pass_through().model == "openai/gpt-4o-mini"
 
 
-def test_explicit_config_overrides_preset(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_explicit_config_overrides_preset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", "secret-key")
     config_path = tmp_path / "openfusion.yaml"
     config_path.write_text(
@@ -174,9 +173,7 @@ def test_actual_openfusion_config(monkeypatch: pytest.MonkeyPatch) -> None:
     # COMMANDCODE_CREDENTIALS is a JSON blob (auth.json contents) — the simple
     # mock-secret-key-value for the other vars would fail parse_commandcode_credentials
     # (which needs valid JSON to extract the apiKey). Override AFTER the loop.
-    monkeypatch.setenv(
-        "COMMANDCODE_CREDENTIALS", '{"apiKey":"mock-cc-key","userId":"mock-uid"}'
-    )
+    monkeypatch.setenv("COMMANDCODE_CREDENTIALS", '{"apiKey":"mock-cc-key","userId":"mock-uid"}')
     config = load_config(Path("openfusion.yaml"))
     assert config.strategy == Strategy.PANEL
     assert len(config.panel) == 6
@@ -206,11 +203,9 @@ def test_actual_openfusion_config(monkeypatch: pytest.MonkeyPatch) -> None:
     assert config.cost_controls.judge_max_tokens == 65536
 
 
-
-
-
-
-def _member(model: str, auth_type: AuthType = AuthType.API_KEY, tier: int | None = None) -> PanelMember:
+def _member(
+    model: str, auth_type: AuthType = AuthType.API_KEY, tier: int | None = None
+) -> PanelMember:
     return PanelMember(
         base_url="https://mock/v1",
         api_key="k",
@@ -272,11 +267,13 @@ def test_resolve_strategy_config_positional_tiers() -> None:
 
 def test_resolve_strategy_config_explicit_tiers() -> None:
     """Explicit tiers: highest-tier member wins."""
-    cfg = _parallel_cfg([
-        _member("m1", tier=1),
-        _member("m3", tier=3),
-        _member("m2", tier=2),
-    ])
+    cfg = _parallel_cfg(
+        [
+            _member("m1", tier=1),
+            _member("m3", tier=3),
+            _member("m2", tier=2),
+        ]
+    )
     out = resolve_strategy_config(cfg)
     assert out.judge is not None
     assert out.judge.model == "m3"
@@ -284,10 +281,12 @@ def test_resolve_strategy_config_explicit_tiers() -> None:
 
 def test_resolve_strategy_config_top_tie_first_wins() -> None:
     """When two members share the highest tier, the first-listed wins."""
-    cfg = _parallel_cfg([
-        _member("m1", tier=2),
-        _member("m2", tier=2),
-    ])
+    cfg = _parallel_cfg(
+        [
+            _member("m1", tier=2),
+            _member("m2", tier=2),
+        ]
+    )
     out = resolve_strategy_config(cfg)
     assert out.judge is not None
     assert out.judge.model == "m1"
@@ -315,7 +314,6 @@ def test_resolve_strategy_config_noop_for_panel() -> None:
     assert out.judge is None
 
 
-
 def test_quorum_defaults_disabled() -> None:
     cfg = OpenFusionConfig()
     assert cfg.quorum.min_members == 0
@@ -323,9 +321,7 @@ def test_quorum_defaults_disabled() -> None:
 
 
 def test_quorum_parses_from_dict() -> None:
-    cfg = OpenFusionConfig.model_validate(
-        {"quorum": {"min_members": 2, "grace_seconds": 5.0}}
-    )
+    cfg = OpenFusionConfig.model_validate({"quorum": {"min_members": 2, "grace_seconds": 5.0}})
     assert cfg.quorum.min_members == 2
     assert cfg.quorum.grace_seconds == 5.0
 
@@ -340,10 +336,17 @@ def test_parse_tiered_names() -> None:
 
 
 def test_parse_tiered_names_rejects_non_matches() -> None:
-    for name in ("parallel", "cascade", "parallel1x", "x-cascade2", "openfusion",
-                 "OpenFusion Parallel", "gpt-4o", ""):
+    for name in (
+        "parallel",
+        "cascade",
+        "parallel1x",
+        "x-cascade2",
+        "openfusion",
+        "OpenFusion Parallel",
+        "gpt-4o",
+        "",
+    ):
         assert parse_tiered_fusion_model(name) is None
-
 
 
 def test_judge_from_commandcode_member_round_trips_auth() -> None:
@@ -359,3 +362,47 @@ def test_judge_from_commandcode_member_round_trips_auth() -> None:
     # as_member must restore the auth_type so UpstreamClient dispatches to the
     # CommandCode OAuth path (credential-blob parsing) instead of plain bearer.
     assert judge.as_member().auth_type == AuthType.COMMANDCODE_OAUTH
+
+
+def _tiered_base_cfg(n: int = 6, tiers: list[int] | None = None) -> OpenFusionConfig:
+    return OpenFusionConfig(
+        strategy=Strategy.PANEL,
+        panel=[_member(f"m{i}", tier=None if tiers is None else tiers[i]) for i in range(n)],
+        judge=JudgeConfig(base_url="https://mock/v1", api_key="jk", model="yaml-judge"),
+    )
+
+
+def test_apply_tiered_fusion_trims_and_forces_judge() -> None:
+    cfg = _tiered_base_cfg()
+    out = apply_tiered_fusion(cfg, Strategy.PARALLEL, 2, "parallel2")
+    assert out.strategy == Strategy.PARALLEL
+    assert [m.model for m in out.panel] == ["m0", "m1", "m2"]
+    assert out.judge is not None
+    assert out.judge.model == "m2"  # yaml judge overridden by the suffix
+    assert out.fusion_model_name == "parallel2"
+    assert out.fusion_display_name == "parallel2"
+    assert len(cfg.panel) == 6  # original untouched
+
+
+def test_apply_tiered_fusion_rejects_out_of_range() -> None:
+    cfg = _tiered_base_cfg()
+    for bad in (0, 6, 99):
+        with pytest.raises(ValueError, match="parallel1..parallel5"):
+            apply_tiered_fusion(cfg, Strategy.PARALLEL, bad, f"parallel{bad}")
+
+
+def test_apply_tiered_fusion_honors_explicit_tiers() -> None:
+    # Config order m0,m1,m2 but explicit tiers 3,1,2 → tier order m1,m2,m0.
+    cfg = _tiered_base_cfg(n=3, tiers=[3, 1, 2])
+    out = apply_tiered_fusion(cfg, Strategy.CASCADE, 1, "cascade1")
+    assert [m.model for m in out.panel] == ["m1", "m2"]
+    assert out.judge is not None and out.judge.model == "m2"
+
+
+def test_apply_tiered_fusion_commandcode_top_gets_commandcode_judge() -> None:
+    cfg = _tiered_base_cfg(n=4)
+    cc = _member("deepseek/deepseek-v4-pro", auth_type=AuthType.COMMANDCODE_OAUTH)
+    cfg = cfg.model_copy(update={"panel": [*cfg.panel[:3], cc]})
+    out = apply_tiered_fusion(cfg, Strategy.PARALLEL, 3, "parallel3")
+    assert out.judge is not None
+    assert out.judge.transport == JudgeTransport.COMMANDCODE

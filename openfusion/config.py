@@ -95,6 +95,7 @@ class AuthType(StrEnum):
     COMMAND_CODE = "command_code"
     COMMANDCODE_OAUTH = "commandcode_oauth"
 
+
 class AnthropicAuthConfig(BaseModel):
     access_token: str | None = None
     refresh_token: str | None = None
@@ -174,17 +175,13 @@ class JudgeConfig(BaseModel):
     }
 
     @classmethod
-    def from_member(
-        cls, member: PanelMember, *, max_panel_tokens: int = 120_000
-    ) -> JudgeConfig:
+    def from_member(cls, member: PanelMember, *, max_panel_tokens: int = 120_000) -> JudgeConfig:
         """Inverse of as_member(): promote a PanelMember to a JudgeConfig.
 
         Known limitation: JudgeConfig has no extra_body/max_input_tokens, so
         member-specific upstream quirks are lost. Acceptable for v1.
         """
-        transport = cls._AUTH_TO_TRANSPORT.get(
-            member.auth_type, JudgeTransport.CHAT_COMPLETIONS
-        )
+        transport = cls._AUTH_TO_TRANSPORT.get(member.auth_type, JudgeTransport.CHAT_COMPLETIONS)
         return cls(
             base_url=member.base_url,
             api_key=member.api_key,
@@ -215,6 +212,7 @@ class CompressorConfig(BaseModel):
     The compressor model should have a context window at least as large as
     the largest user message you want to handle (typically 1M-class).
     """
+
     base_url: str
     api_key: str
     model: str
@@ -479,6 +477,7 @@ class OpenFusionConfig(BaseModel):
     # degradation, matching the single-layer panel's behavior. Independent of
     # `strategy` (only affects Strategy.TWO_LAYER). All-failed layers still hard-fail.
     strict_two_layer: bool = False
+
     def resolved_pass_through(self) -> PassThroughConfig:
         if self.pass_through is not None:
             return self.pass_through
@@ -490,7 +489,6 @@ class OpenFusionConfig(BaseModel):
             api_key=member.api_key,
             model=member.model,
         )
-
 
     def pass_through_members(self) -> dict[str, PanelMember]:
         """Index every configured upstream model by its ``model`` id.
@@ -547,6 +545,7 @@ class OpenFusionConfig(BaseModel):
         for m in self.extra_pass_through:
             add(m)
         return out
+
 
 def _apply_preset(raw: dict[str, Any]) -> dict[str, Any]:
     """Fill panel/judge/tools defaults from a named preset.
@@ -711,10 +710,55 @@ def parse_tiered_fusion_model(name: Any) -> tuple[Strategy, int] | None:
     match = _TIERED_FUSION_RE.match(str(name or "").strip())
     if not match:
         return None
-    strategy = (
-        Strategy.PARALLEL if match.group(1).lower() == "parallel" else Strategy.CASCADE
-    )
+    strategy = Strategy.PARALLEL if match.group(1).lower() == "parallel" else Strategy.CASCADE
     return strategy, int(match.group(2))
+
+
+def apply_tiered_fusion(
+    cfg: OpenFusionConfig,
+    strategy: Strategy,
+    top_tier: int,
+    model_name: str,
+) -> OpenFusionConfig:
+    """Trim the panel to tiers 0..top_tier and force the tier-N member as judge.
+
+    The suffix defines where the ladder ends, so any config-level ``judge`` is
+    deliberately replaced by the top member (default max_panel_tokens). Tier
+    order follows the same rule as resolve_strategy_config: explicit ``tier``
+    fields (all-or-none) sorted ascending with stable index tie-break,
+    otherwise list position. Raises ValueError (caller maps to HTTP 400) for
+    an empty panel, mixed tier config, or out-of-range top_tier.
+    """
+    members = cfg.panel
+    if not members:
+        raise ValueError(f"{model_name!r} requires a configured panel")
+    max_tier = len(members) - 1
+    if not 1 <= top_tier <= max_tier:
+        raise ValueError(
+            f"{model_name!r} is out of range for this server's {len(members)}-member "
+            f"panel: valid names are parallel1..parallel{max_tier} and "
+            f"cascade1..cascade{max_tier}"
+        )
+    has_explicit = [m.tier is not None for m in members]
+    if any(has_explicit) and not all(has_explicit):
+        raise ValueError(
+            "Mixed tier configuration: either all panel members must set 'tier' "
+            "explicitly or none may. Remove 'tier' from all members or set it on all."
+        )
+    if all(has_explicit):
+        order = sorted(range(len(members)), key=lambda i: (members[i].tier, i))
+    else:
+        order = list(range(len(members)))
+    chosen = [members[i] for i in order[: top_tier + 1]]
+    return cfg.model_copy(
+        update={
+            "strategy": strategy,
+            "panel": chosen,
+            "judge": JudgeConfig.from_member(chosen[-1]),
+            "fusion_model_name": model_name,
+            "fusion_display_name": model_name,
+        }
+    )
 
 
 def resolve_strategy_config(cfg: OpenFusionConfig) -> OpenFusionConfig:
@@ -762,11 +806,7 @@ def resolve_strategy_config(cfg: OpenFusionConfig) -> OpenFusionConfig:
     if cfg.judge is not None:
         return cfg
 
-    tiers = (
-        [m.tier for m in members]
-        if all(has_explicit)
-        else list(range(1, len(members) + 1))
-    )
+    tiers = [m.tier for m in members] if all(has_explicit) else list(range(1, len(members) + 1))
 
     max_tier = max(tiers)
     top_index = next(i for i, t in enumerate(tiers) if t == max_tier)
