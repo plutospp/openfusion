@@ -51,7 +51,7 @@ from openfusion.metrics import METRICS
 from openfusion.overrides import apply_overrides, fill_missing_keys, is_missing_api_key
 from openfusion.pricing import get_prices
 from openfusion.responsecache import ResponseCache, cache_key
-from openfusion.router import RouteDecision, route_request
+from openfusion.router import RouteDecision, apply_adaptive_panel, route_request
 from openfusion.stream import (
     buffer_ranked,
     buffer_synthesis,
@@ -484,6 +484,8 @@ def create_app(
                 if decision == RouteDecision.SOLO:
                     wants_fusion = False
                     routed = _routed_pass_through(cfg, route_model)
+                else:
+                    cfg = apply_adaptive_panel(body, cfg)
 
             acquired = limiter.acquire()
 
