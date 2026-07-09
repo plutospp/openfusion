@@ -12,7 +12,14 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Any
 
-from openfusion.config import RouteModel, RouterConfig, RouterMode, Tier
+from openfusion.config import (
+    OpenFusionConfig,
+    RouteModel,
+    RouterConfig,
+    RouterMode,
+    Strategy,
+    Tier,
+)
 from openfusion.cost import RequestPhase
 from openfusion.upstream import UpstreamClient
 
@@ -218,3 +225,40 @@ async def route_request(
     if decision == RouteDecision.SOLO:
         return RouteDecision.SOLO, select_model(body, config)
     return RouteDecision.FUSE, None
+
+
+def adaptive_panel_size(
+    body: dict[str, Any], config: RouterConfig, total_members: int
+) -> int:
+    """How many panel members a FUSE-routed request should run.
+
+    STRONG-tier prompts keep the full panel; everything else is capped at
+    ``balanced_panel_members``. This is opensquilla's idea of scaling
+    ensemble size with routed difficulty, reusing the existing prompt_tier()
+    signals instead of an ML router.
+    """
+    if not config.adaptive_panel:
+        return total_members
+    if prompt_tier(_user_text(body)) == Tier.STRONG:
+        return total_members
+    return min(config.balanced_panel_members, total_members)
+
+
+def apply_adaptive_panel(
+    body: dict[str, Any], cfg: OpenFusionConfig
+) -> OpenFusionConfig:
+    """Return cfg with the panel trimmed for this prompt, or cfg unchanged.
+
+    Only Strategy.PANEL is trimmed: self-fusion expands a single member,
+    two-layer has layer semantics, and parallel/cascade derive the judge from
+    the tier ladder — trimming those would change their meaning, not just
+    their cost.
+    """
+    if not (cfg.router.enabled and cfg.router.adaptive_panel):
+        return cfg
+    if cfg.strategy != Strategy.PANEL:
+        return cfg
+    size = adaptive_panel_size(body, cfg.router, len(cfg.panel))
+    if size >= len(cfg.panel):
+        return cfg
+    return cfg.model_copy(update={"panel": cfg.panel[:size]})

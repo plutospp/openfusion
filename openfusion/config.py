@@ -285,6 +285,13 @@ class RouterConfig(BaseModel):
     # Candidates for the single-model (SOLO) branch; empty = use the default
     # pass-through model.
     route_models: list[RouteModel] = Field(default_factory=list)
+    # Adaptive panel sizing (adopted from opensquilla's difficulty-scaled
+    # router_dynamic ensemble): when a request is routed FUSE, prompts below
+    # STRONG tier run a reduced panel of the first `balanced_panel_members`
+    # configured members (config order = operator preference). STRONG-tier
+    # prompts always get the full panel. Only applies to Strategy.PANEL.
+    adaptive_panel: bool = False
+    balanced_panel_members: int = Field(default=2, ge=1)
 
 
 class DebateConfig(BaseModel):

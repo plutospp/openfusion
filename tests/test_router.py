@@ -20,6 +20,8 @@ from openfusion.config import (
 )
 from openfusion.router import (
     RouteDecision,
+    adaptive_panel_size,
+    apply_adaptive_panel,
     prompt_tier,
     route,
     route_async,
@@ -305,3 +307,57 @@ async def test_route_request_classifier_error_falls_back(mock_router) -> None:
     decision, rm = await route_request(_body("hi"), _model_routes(), client)
     assert decision == RouteDecision.SOLO and rm.model == "cheap/fast"
     await client.aclose()
+
+
+# ~360 chars, >=200 and <600, contains no _STRONG_KEYWORDS and no code block,
+# so prompt_tier() classifies it BALANCED.
+_BALANCED_PROMPT = "please tell me about the history of tea and how it spread. " * 6
+
+
+def _adaptive_cfg(n_members: int = 4) -> OpenFusionConfig:
+    return OpenFusionConfig(
+        strategy=Strategy.PANEL,
+        panel=[
+            PanelMember(
+                base_url="https://mock.upstream/v1",
+                api_key="k",
+                model=f"m{i}",
+                label=f"m{i}",
+            )
+            for i in range(n_members)
+        ],
+        router=RouterConfig(enabled=True, adaptive_panel=True, balanced_panel_members=2),
+    )
+
+
+def test_adaptive_size_disabled_returns_full_panel() -> None:
+    cfg = RouterConfig(enabled=True)  # adaptive_panel defaults to False
+    assert adaptive_panel_size(_body(_BALANCED_PROMPT), cfg, 4) == 4
+
+
+def test_adaptive_size_caps_balanced_prompts() -> None:
+    cfg = RouterConfig(enabled=True, adaptive_panel=True, balanced_panel_members=2)
+    assert adaptive_panel_size(_body(_BALANCED_PROMPT), cfg, 4) == 2
+
+
+def test_adaptive_size_keeps_full_panel_for_strong_prompts() -> None:
+    cfg = RouterConfig(enabled=True, adaptive_panel=True, balanced_panel_members=2)
+    assert adaptive_panel_size(_body("analyze the trade-offs " + "x " * 300), cfg, 4) == 4
+
+
+def test_apply_adaptive_panel_trims_in_config_order() -> None:
+    cfg = _adaptive_cfg()
+    trimmed = apply_adaptive_panel(_body(_BALANCED_PROMPT), cfg)
+    assert [m.model for m in trimmed.panel] == ["m0", "m1"]
+    assert len(cfg.panel) == 4  # original config object untouched
+
+
+def test_apply_adaptive_panel_ignores_non_panel_strategies() -> None:
+    cfg = _adaptive_cfg().model_copy(update={"strategy": Strategy.SELF_FUSION})
+    assert apply_adaptive_panel(_body(_BALANCED_PROMPT), cfg) is cfg
+
+
+def test_apply_adaptive_panel_noop_when_disabled() -> None:
+    cfg = _adaptive_cfg()
+    cfg = cfg.model_copy(update={"router": RouterConfig(enabled=True)})
+    assert apply_adaptive_panel(_body(_BALANCED_PROMPT), cfg) is cfg
