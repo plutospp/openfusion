@@ -11,6 +11,8 @@ export interface ActiveConfig {
   api_key_set: boolean;
   presets: Record<string, { panel: string[]; judge: string }>;
   fusion_model: string;
+  layer1_panel: string[];
+  layer2_panel: string[];
 }
 
 const UNREACHABLE =

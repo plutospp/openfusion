@@ -100,6 +100,8 @@ def _active_config_payload(cfg: OpenFusionConfig, runtime_key: str | None) -> di
         "presets": _preset_summary(),
         "fusion_model": cfg.fusion_model_name,
         "fusion_display_name": cfg.fusion_display_name,
+        "layer1_panel": [member.model for member in cfg.layer1_panel],
+        "layer2_panel": [member.model for member in cfg.layer2_panel],
     }
 
 

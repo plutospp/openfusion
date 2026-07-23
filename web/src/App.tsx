@@ -40,6 +40,7 @@ import {
 } from "@/lib/api";
 
 type Preset = "quality" | "budget" | "custom";
+type TwoLayerTab = "proposers" | "critic" | "aggregator";
 
 interface ProgressState {
   stage: "panel" | "synthesis";
@@ -54,6 +55,7 @@ interface ProgressState {
 export default function App() {
   const [config, setConfig] = useState<ActiveConfig | null>(null);
   const [preset, setPreset] = useState<Preset>("quality");
+  const [twoLayerTab, setTwoLayerTab] = useState<TwoLayerTab>("proposers");
   const [panel, setPanel] = useState<string[]>([]);
   const [judge, setJudge] = useState("");
   const [webSearch, setWebSearch] = useState(false);
@@ -79,8 +81,10 @@ export default function App() {
   const [hasRun, setHasRun] = useState(false);
   const [estimate, setEstimate] = useState<Estimate | null>(null);
   const answerRef = useRef("");
+  const customSnapshotRef = useRef<{ panel: string[]; judge: string } | null>(null);
 
   const allowOverrides = config?.allow_request_overrides ?? false;
+  const hasTwoLayer = (config?.layer1_panel?.length ?? 0) > 0 && (config?.layer2_panel?.length ?? 0) > 0;
 
   const modelSuggestions = (() => {
     const set = new Set<string>();
@@ -130,11 +134,31 @@ export default function App() {
   }, [prompt, panel, judge, webSearch, maxTokens, allowOverrides, config]);
 
   function applyPreset(name: Preset) {
+    if (preset === "custom" && name !== "custom") {
+      // Leaving Custom — snapshot the current panel/judge (which may hold
+      // user edits on allow_request_overrides deployments) so they survive
+      // a round trip through Quality/Budget instead of getting wiped.
+      customSnapshotRef.current = { panel: panel.slice(), judge };
+    }
     setPreset(name);
     if (name !== "custom" && config?.presets?.[name]) {
       setPanel(config.presets[name].panel.slice());
       setJudge(config.presets[name].judge);
       setWebSearch(true);
+    } else if (name === "custom") {
+      // Restore whatever was on Custom before we left it (edits included).
+      // Without this, switching to Quality/Budget (which overwrite
+      // panel/judge) and back to Custom left the preset's leftover values
+      // in place instead of the real custom config. First-ever visit (no
+      // snapshot yet) falls back to the server's configured panel/judge.
+      const snap = customSnapshotRef.current;
+      if (snap) {
+        setPanel(snap.panel.slice());
+        setJudge(snap.judge);
+      } else if (config) {
+        setPanel(config.panel.slice());
+        setJudge(config.judge || "");
+      }
     }
   }
 
@@ -166,7 +190,7 @@ export default function App() {
     setUsage(null);
 
     const payload: any = {
-      model: config?.fusion_model || "openfusion",
+      model: hasTwoLayer ? "OpenFusion 1M MoA" : (config?.fusion_model || "openfusion"),
       messages: [{ role: "user", content: prompt }],
       stream: true,
     };
@@ -304,51 +328,90 @@ export default function App() {
 
         <Card>
           <CardContent className="flex flex-col gap-4">
-            <Tabs value={preset} onValueChange={(v) => applyPreset(v as Preset)}>
-              <TabsList>
-                <TabsTrigger value="quality">Quality</TabsTrigger>
-                <TabsTrigger value="budget">Budget</TabsTrigger>
-                <TabsTrigger value="custom">Custom</TabsTrigger>
-              </TabsList>
-            </Tabs>
+            {hasTwoLayer ? (
+              <>
+                <Tabs value={twoLayerTab} onValueChange={(v) => setTwoLayerTab(v as TwoLayerTab)}>
+                  <TabsList>
+                    <TabsTrigger value="proposers">Proposers</TabsTrigger>
+                    <TabsTrigger value="critic">Critics</TabsTrigger>
+                    <TabsTrigger value="aggregator">Aggregator</TabsTrigger>
+                  </TabsList>
+                </Tabs>
 
-            <div className="flex flex-wrap items-center gap-2">
-              {panel.map((model, i) => (
-                <ModelChip
-                  key={i}
-                  value={model}
-                  editable={allowOverrides}
-                  options={modelSuggestions}
-                  onChange={(v) => setPanel((p) => p.map((m, j) => (j === i ? v : m)))}
-                  onRemove={() => {
-                    setPanel((p) => p.filter((_, j) => j !== i));
-                    setPreset("custom");
-                  }}
-                />
-              ))}
-              {allowOverrides && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => {
-                    setPanel((p) => [...p, ""]);
-                    setPreset("custom");
-                  }}
-                >
-                  <Plus className="h-3.5 w-3.5" /> Add model
-                </Button>
-              )}
-            </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {twoLayerTab === "proposers" && (
+                    <>
+                      <span className="text-sm text-muted-foreground">Propose with</span>
+                      {(config?.layer1_panel ?? []).map((model) => (
+                        <ModelChip key={model} value={model} editable={false} onChange={() => {}} />
+                      ))}
+                    </>
+                  )}
+                  {twoLayerTab === "critic" && (
+                    <>
+                      <span className="text-sm text-muted-foreground">Critic with</span>
+                      {(config?.layer2_panel ?? []).map((model) => (
+                        <ModelChip key={model} value={model} editable={false} onChange={() => {}} />
+                      ))}
+                    </>
+                  )}
+                  {twoLayerTab === "aggregator" && config?.judge && (
+                    <>
+                      <span className="text-sm text-muted-foreground">Fuse with</span>
+                      <ModelChip value={config.judge} editable={false} onChange={() => {}} />
+                    </>
+                  )}
+                </div>
+              </>
+            ) : (
+              <>
+                <Tabs value={preset} onValueChange={(v) => applyPreset(v as Preset)}>
+                  <TabsList>
+                    <TabsTrigger value="quality">Quality</TabsTrigger>
+                    <TabsTrigger value="budget">Budget</TabsTrigger>
+                    <TabsTrigger value="custom">Custom</TabsTrigger>
+                  </TabsList>
+                </Tabs>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-sm text-muted-foreground">Fuse with</span>
-              <ModelChip
-                value={judge}
-                editable={allowOverrides}
-                options={modelSuggestions}
-                onChange={setJudge}
-              />
-            </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {panel.map((model, i) => (
+                    <ModelChip
+                      key={i}
+                      value={model}
+                      editable={allowOverrides}
+                      options={modelSuggestions}
+                      onChange={(v) => setPanel((p) => p.map((m, j) => (j === i ? v : m)))}
+                      onRemove={() => {
+                        setPanel((p) => p.filter((_, j) => j !== i));
+                        setPreset("custom");
+                      }}
+                    />
+                  ))}
+                  {allowOverrides && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        setPanel((p) => [...p, ""]);
+                        setPreset("custom");
+                      }}
+                    >
+                      <Plus className="h-3.5 w-3.5" /> Add model
+                    </Button>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm text-muted-foreground">Fuse with</span>
+                  <ModelChip
+                    value={judge}
+                    editable={allowOverrides}
+                    options={modelSuggestions}
+                    onChange={setJudge}
+                  />
+                </div>
+              </>
+            )}
 
             <Textarea
               className="min-h-[120px] border-0 px-1 text-base shadow-none focus-visible:ring-0"
