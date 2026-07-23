@@ -165,12 +165,17 @@ def test_actual_openfusion_config(monkeypatch: pytest.MonkeyPatch) -> None:
         "NVIDIA_API_KEY",
         "AGNES_API_KEY",
         "MISTRAL_API_KEY",
+        "STEPFUN_API_KEY",
         "ANTIGRAVITY_CREDENTIALS",
         "CLAUDE_ACCESS_TOKEN",
+        "SAKANA_API_KEY",
+        "OPENROUTER_API_KEY",
+        "KIMI_API_KEY",
+        "QWEN_TOKEN_PLAN_API_KEY",
     ]
     for var in required_vars:
         monkeypatch.setenv(var, "mock-secret-key-value")
-    # COMMANDCODE_CREDENTIALS is a JSON blob (auth.json contents) — the simple
+    # COMMANDCODE_CREDENTIALS is a JSON blob (auth.json contents) -- the simple
     # mock-secret-key-value for the other vars would fail parse_commandcode_credentials
     # (which needs valid JSON to extract the apiKey). Override AFTER the loop.
     monkeypatch.setenv("COMMANDCODE_CREDENTIALS", '{"apiKey":"mock-cc-key","userId":"mock-uid"}')
@@ -181,24 +186,40 @@ def test_actual_openfusion_config(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "codex" not in labels
 
     assert config.judge is not None
-    assert config.judge.model == "claude-sonnet-5"
-    assert config.judge.transport == JudgeTransport.ANTHROPIC
+    assert config.judge.model == "kimi-k3"
+    assert config.judge.transport == JudgeTransport.CHAT_COMPLETIONS
+    assert config.judge.omp_provider == "kimi-code"
+    # Panel's claude member resolves its bearer credential live via omp
+    # (static CLAUDE_ACCESS_TOKEN is fallback-only); confirm the field made it through.
+    panel_by_label = {m.label: m for m in config.panel}
+    assert panel_by_label["claude"].omp_provider == "anthropic"
     # Two-layer 1M MoA structure
-    # L1 = 1M-context models (gemini-3.5-flash via Google AI Studio, MiniMax-M3)
-    # L2 = refiner models (glm-5.2 + 2 CommandCode via commandcode_oauth)
-    assert [m.model for m in config.layer1_panel] == ["gemini-3.5-flash", "MiniMax-M3"]
-    assert [m.model for m in config.layer2_panel] == [
-        "glm-5.2",
+    # L1 = 1M-context models (deepseek, xiaomi, MiniMax-M3, gemini-3.6-flash)
+    assert [m.model for m in config.layer1_panel] == [
         "deepseek/deepseek-v4-pro",
         "xiaomi/mimo-v2.5-pro",
+        "MiniMax-M3",
+        "gemini-3.6-flash",
     ]
-    # The two CC L2 members must use the commandcode_oauth transport.
-    cc_l2 = [m for m in config.layer2_panel if "deepseek" in m.model or "xiaomi" in m.model]
-    assert all(m.auth_type == AuthType.COMMANDCODE_OAUTH for m in cc_l2)
-    # All active models have 1M context → no compressor needed; panel.py
-    # would fall back to mechanical truncation otherwise.
-    assert config.compressor is None
-    assert all(m.max_input_tokens == 1048576 for m in config.layer2_panel)
+    # L2 = refiner models (glm, claude via anthropic_oauth, fugu-ultra via
+    # openai_responses, qwen3.8-max-preview via Alibaba's token-plan MaaS)
+    assert [m.model for m in config.layer2_panel] == [
+        "glm-5.2",
+        "claude-sonnet-5",
+        "fugu-ultra",
+        "qwen3.8-max-preview",
+    ]
+    l2_by_label = {m.label: m for m in config.layer2_panel}
+    assert l2_by_label["l2-claude"].auth_type == AuthType.ANTHROPIC_OAUTH
+    assert l2_by_label["l2-claude"].omp_provider == "anthropic"
+    assert l2_by_label["l2-fugu-ultra"].auth_type == AuthType.OPENAI_RESPONSES
+    assert l2_by_label["l2-fugu-ultra"].base_url == "https://api.sakana.ai/v1"
+    assert l2_by_label["l2-qwen"].auth_type == AuthType.API_KEY
+    assert l2_by_label["l2-qwen"].omp_provider is None
+    assert (
+        l2_by_label["l2-qwen"].base_url
+        == "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
+    )
     assert config.cost_controls.panel_max_tokens == 65536
     assert config.cost_controls.judge_max_tokens == 65536
 

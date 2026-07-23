@@ -11,6 +11,7 @@ import json
 
 import httpx
 import pytest
+import respx
 
 from openfusion.config import AuthType, PanelMember
 from openfusion.upstream import UpstreamClient
@@ -171,3 +172,103 @@ async def test_anthropic_stream_normalizes_sse_chunks(mock_router) -> None:
     # Last chunk has finish_reason
     last = chunks[-1]
     assert last["choices"][0]["finish_reason"] == "stop"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_oauth_dispatch_includes_beta_headers(mock_router: respx.MockRouter) -> None:
+    """Anthropic OAuth dispatch must send anthropic-beta with oauth-2025-04-20
+    and a Claude-Code-shaped User-Agent."""
+    route = mock_router.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5",
+                "content": [{"type": "text", "text": "hi"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 1},
+            },
+        )
+    )
+    member = PanelMember(
+        base_url="https://api.anthropic.com",
+        api_key="sk-ant-oat-test-token",
+        model="claude-sonnet-5",
+        label="test-claude",
+        auth_type="anthropic_oauth",
+    )
+    client = UpstreamClient()
+    result = await client.chat_completion(
+        member,
+        {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 100},
+        stream=False,
+    )
+    assert isinstance(result, dict)
+    assert result["choices"][0]["message"]["content"] == "hi"
+
+    captured = route.calls.last.request
+    assert "oauth-2025-04-20" in captured.headers["anthropic-beta"]
+    assert "interleaved-thinking-2025-05-14" in captured.headers["anthropic-beta"]
+    assert "context-management-2025-06-27" in captured.headers["anthropic-beta"]
+    assert "claude-cli" in captured.headers["user-agent"]
+    assert "x-client-request-id" in captured.headers
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_anthropic_dispatch_resolves_omp_provider(mock_router: respx.MockRouter) -> None:
+    """A member with omp_provider set resolves its credential dynamically and
+    uses the omp-resolved token (not the static api_key) in the Anthropic
+    Authorization header — the same mechanism proven for the plain API-key
+    dispatch path, now wired into _anthropic_dispatch too."""
+    from unittest.mock import AsyncMock, patch
+
+    from openfusion import auth as auth_mod
+
+    route = mock_router.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_2",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5",
+                "content": [{"type": "text", "text": "hi"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 1},
+            },
+        )
+    )
+    member = PanelMember(
+        base_url="https://api.anthropic.com",
+        api_key="static-fallback-should-not-be-used",
+        model="claude-sonnet-5",
+        label="l2-claude",
+        auth_type="anthropic_oauth",
+        omp_provider="anthropic",
+    )
+    auth_mod._OMP_CREDENTIAL_CACHE.pop("anthropic", None)
+    try:
+        with patch(
+            "openfusion.auth._fetch_omp_token",
+            new_callable=AsyncMock,
+            return_value="sk-ant-oat-live-resolved-token",
+        ) as mock_fetch:
+            client = UpstreamClient()
+            try:
+                result = await client.chat_completion(
+                    member,
+                    {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 100},
+                    stream=False,
+                )
+            finally:
+                await client.aclose()
+
+        assert result["choices"][0]["message"]["content"] == "hi"
+        mock_fetch.assert_called_once_with("anthropic")
+        captured = route.calls.last.request
+        assert captured.headers["authorization"] == "Bearer sk-ant-oat-live-resolved-token"
+    finally:
+        auth_mod._OMP_CREDENTIAL_CACHE.pop("anthropic", None)

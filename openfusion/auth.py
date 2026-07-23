@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+import logging
 import time
+import uuid
 from typing import Any
 
 import httpx
@@ -40,7 +43,20 @@ def build_anthropic_messages_request(
     return body
 
 
+_CLAUDE_CODE_AGENT_BETAS = [
+    "claude-code-20250219",
+    "oauth-2025-04-20",
+    "interleaved-thinking-2025-05-14",
+    "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05",
+    "mid-conversation-system-2026-04-07",
+    "advanced-tool-use-2025-11-20",
+]
+
+
 def build_anthropic_headers(access_token: str, betas: list[str] | None = None) -> dict[str, str]:
+    """Build Anthropic Messages API headers shaped like Claude Code's OAuth fingerprint."""
+    effective_betas = betas if betas is not None else _CLAUDE_CODE_AGENT_BETAS
     headers: dict[str, str] = {
         "Authorization": f"Bearer {access_token}",
         "Content-Type": "application/json",
@@ -48,9 +64,11 @@ def build_anthropic_headers(access_token: str, betas: list[str] | None = None) -
         "anthropic-version": "2023-06-01",
         "anthropic-dangerous-direct-browser-access": "true",
         "x-app": "cli",
+        "User-Agent": "claude-cli/2.1.165 (external, local-agent, agent-sdk/0.3.165)",
+        "x-client-request-id": str(uuid.uuid4()),
     }
-    if betas:
-        headers["anthropic-beta"] = ", ".join(betas)
+    if effective_betas:
+        headers["anthropic-beta"] = ", ".join(effective_betas)
     return headers
 
 
@@ -312,6 +330,121 @@ async def resolve_antigravity_credentials(
         client, token, base_url, refresh_token or token
     )
     return token, project_id
+
+# ---------------------------------------------------------------------------
+# omp credential refresh (bounded subprocess call)
+# ---------------------------------------------------------------------------
+
+
+_OMP_LOGGER = logging.getLogger("openfusion.omp_credentials")
+# Refresh a little before real expiry to avoid edge races.
+_OMP_REFRESH_SKEW_SECONDS = 60.0
+# Timeout for the `omp token <provider>` subprocess call.
+_OMP_SUBPROCESS_TIMEOUT_SECONDS = 15.0
+# Conservative fixed cache window for opaque (non-JWT) credentials, e.g.
+# Anthropic's sk-ant-oat... tokens carry no readable expiry claim. Chosen
+# short enough to stay safe even if the true token lifetime is much shorter
+# than typical OAuth access tokens (Kimi's JWT, the one credential in this
+# codebase with a *readable* expiry, was observed living ~15 minutes).
+_OMP_OPAQUE_TOKEN_TTL_SECONDS = 900.0
+# Process-wide cache keyed by omp_provider -> (token, expires_at_epoch_s).
+_OMP_CREDENTIAL_CACHE: dict[str, tuple[str, float]] = {}
+
+
+def _decode_jwt_exp(token: str) -> float | None:
+    """Decode the ``exp`` claim from a JWT payload (no signature verification).
+
+    Returns the expiry as epoch seconds, or *None* if the token is not a
+    well-formed JWT (not 3 dot-separated segments, or the payload is not
+    decodable/parseable, or has no ``exp`` claim).
+    """
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    payload_b64 = parts[1]
+    # Pad for base64 decoding.
+    padding = 4 - len(payload_b64) % 4
+    if padding != 4:
+        payload_b64 += "=" * padding
+    try:
+        payload_bytes = base64.urlsafe_b64decode(payload_b64)
+        payload = json.loads(payload_bytes)
+    except (ValueError, json.JSONDecodeError):
+        return None
+    exp = payload.get("exp")
+    if exp is None:
+        return None
+    try:
+        return float(exp)
+    except (TypeError, ValueError):
+        return None
+
+
+async def _fetch_omp_token(omp_provider: str) -> str:
+    """Run ``omp token <omp_provider>`` and return stdout (the credential).
+
+    Raises ``RuntimeError`` on timeout, non-zero exit, or empty output.
+    """
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "omp", "token", omp_provider,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(
+            proc.communicate(), timeout=_OMP_SUBPROCESS_TIMEOUT_SECONDS
+        )
+    except asyncio.TimeoutError as exc:
+        raise RuntimeError(
+            f"omp token {omp_provider} timed out after {_OMP_SUBPROCESS_TIMEOUT_SECONDS}s"
+        ) from exc
+    except FileNotFoundError as exc:
+        raise RuntimeError("omp binary not found on PATH") from exc
+    if proc.returncode != 0:
+        err_msg = stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(
+            f"omp token {omp_provider} exited with code {proc.returncode}: {err_msg}"
+        )
+    token = stdout.decode("utf-8").strip()
+    if not token:
+        raise RuntimeError(f"omp token {omp_provider} returned empty output")
+    return token
+
+
+async def resolve_omp_credentials(
+    omp_provider: str, static_api_key: str
+) -> str:
+    """Return a valid credential for *omp_provider*, using cache + subprocess refresh.
+
+    Cache key: the ``omp_provider`` string itself (stable, unique per provider).
+    JWT-expiry-based staleness detection with skew-aware refresh.
+    Falls back to *static_api_key* on any failure (logged as a warning).
+    """
+    now = time.time()
+    cached = _OMP_CREDENTIAL_CACHE.get(omp_provider)
+    if cached is not None:
+        token, expires_at = cached
+        if now < expires_at - _OMP_REFRESH_SKEW_SECONDS:
+            return token
+    # Cache miss or stale — fetch fresh.
+    try:
+        fresh_token = await _fetch_omp_token(omp_provider)
+    except RuntimeError as exc:
+        _OMP_LOGGER.warning(
+            "omp token fetch failed for %s, falling back to static api_key: %s",
+            omp_provider, exc,
+        )
+        return static_api_key
+    # Decode JWT expiry for caching. Opaque (non-JWT) tokens like Anthropic's
+    # sk-ant-oat... have no embedded claim to read, but caching them for a
+    # short, conservative fixed window still avoids spawning an omp subprocess
+    # on every single dispatch call — the alternative (skip caching entirely)
+    # meant every Claude request paid ~1-4s of subprocess latency forever.
+    exp_epoch = _decode_jwt_exp(fresh_token)
+    if exp_epoch is None:
+        exp_epoch = now + _OMP_OPAQUE_TOKEN_TTL_SECONDS
+    _OMP_CREDENTIAL_CACHE[omp_provider] = (fresh_token, exp_epoch)
+    return fresh_token
 
 # ---------------------------------------------------------------------------
 # Response normalization: Anthropic / Antigravity → OpenAI-compatible shape
@@ -651,6 +784,20 @@ def normalize_codex_response(
         if parsed_usage:
             result["usage"] = parsed_usage
     return result
+
+
+# ---------------------------------------------------------------------------
+# OpenAI Responses API helpers (for providers like Sakana that use /v1/responses)
+# ---------------------------------------------------------------------------
+
+
+def build_responses_api_headers(api_key: str) -> dict[str, str]:
+    """Plain Bearer auth headers for OpenAI Responses API endpoints."""
+    return {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+    }
 
 # ---------------------------------------------------------------------------
 # CommandCode credential parsing

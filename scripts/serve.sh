@@ -15,4 +15,18 @@ if [ -f .env ]; then
   source .env
   set +a
 fi
+
+# --- Live credential overrides ---
+# omp owns the refresh cycle for short-lived tokens; ask it fresh each boot
+# so openfusion doesn't hold a stale access token from a prior session.
+# Falls back to whatever .env provided if omp is unavailable.
+if command -v omp >/dev/null 2>&1; then
+  _fresh_claude="$(omp token anthropic --raw 2>/dev/null)" && {
+    export CLAUDE_ACCESS_TOKEN="$_fresh_claude"
+  } || echo "warning: omp token anthropic failed, using .env CLAUDE_ACCESS_TOKEN" >&2
+  _fresh_sakana="$(omp token sakana --raw 2>/dev/null)" && {
+    export SAKANA_API_KEY="$_fresh_sakana"
+  } || echo "warning: omp token sakana failed, using .env SAKANA_API_KEY" >&2
+fi
+
 exec openfusion web "$@"

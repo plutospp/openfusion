@@ -94,6 +94,7 @@ class AuthType(StrEnum):
     OPENAI_CODEX_OAUTH = "openai_codex_oauth"
     COMMAND_CODE = "command_code"
     COMMANDCODE_OAUTH = "commandcode_oauth"
+    OPENAI_RESPONSES = "openai_responses"
 
 
 class AnthropicAuthConfig(BaseModel):
@@ -126,6 +127,11 @@ class PanelMember(BaseModel):
     # for small-context models (e.g. 8k legacy) or to declare the true limit
     # for models the lookup table doesn't know about.
     max_input_tokens: int | None = Field(default=None, ge=1)
+    # Optional omp provider name (e.g. "kimi-code"). When set, the static
+    # api_key is replaced at request time with a short-lived credential
+    # fetched via ``omp token <omp_provider>``, cached in-process with
+    # skew-aware JWT-expiry refresh. Falls back to api_key on any failure.
+    omp_provider: str | None = None
 
     @field_validator("base_url")
     @classmethod
@@ -139,6 +145,11 @@ class JudgeConfig(BaseModel):
     model: str
     max_panel_tokens: int = Field(default=120_000, ge=1)
     transport: JudgeTransport = Field(default=JudgeTransport.CHAT_COMPLETIONS)
+    # Optional omp provider name (e.g. "kimi-code"). When set, the static
+    # api_key is replaced at request time with a short-lived credential
+    # fetched via ``omp token <omp_provider>``, cached in-process with
+    # skew-aware JWT-expiry refresh. Falls back to api_key on any failure.
+    omp_provider: str | None = None
 
     @field_validator("transport", mode="before")
     @classmethod
@@ -188,6 +199,7 @@ class JudgeConfig(BaseModel):
             model=member.model,
             transport=transport,
             max_panel_tokens=max_panel_tokens,
+            omp_provider=member.omp_provider,
         )
 
     def as_member(self, label: str = "judge") -> PanelMember:
@@ -198,6 +210,7 @@ class JudgeConfig(BaseModel):
             model=self.model,
             label=label,
             auth_type=self._JUDGE_AUTH_MAP.get(self.transport, AuthType.API_KEY),
+            omp_provider=self.omp_provider,
         )
 
 

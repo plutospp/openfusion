@@ -18,6 +18,7 @@ from openfusion.auth import (
     build_anthropic_messages_request,
     build_antigravity_headers,
     build_antigravity_request,
+    build_responses_api_headers,
     extract_system_from_openai,
     merge_antigravity_sse_chunks,
     normalize_anthropic_response,
@@ -29,6 +30,7 @@ from openfusion.auth import (
     parse_commandcode_credentials,
     parse_gemini_cli_credentials,
     resolve_antigravity_credentials,
+    resolve_omp_credentials,
 )
 from openfusion.codex import (
     codex_headers,
@@ -94,6 +96,10 @@ class UpstreamClient:
             return await self._commandcode_oauth_dispatch(
                 member, body, stream=stream, timeout=timeout, phase=phase
             )
+        if member.auth_type == AuthType.OPENAI_RESPONSES:
+            return await self._openai_responses_dispatch(
+                member, body, stream=stream, timeout=timeout, phase=phase
+            )
         if member.auth_type == AuthType.COMMAND_CODE:
             return await self._commandcode_dispatch(
                 member, body, stream=stream, timeout=timeout, phase=phase
@@ -110,10 +116,14 @@ class UpstreamClient:
         stream: bool,
         timeout: float | None = None,
         phase: str | None = None,
-    ) -> dict[str, Any] | AsyncIterator[dict[str, Any]]:
+        ) -> dict[str, Any] | AsyncIterator[dict[str, Any]]:
+        # Resolve omp-managed credential if configured, falling back to static key.
+        api_key = member.api_key
+        if member.omp_provider:
+            api_key = await resolve_omp_credentials(member.omp_provider, member.api_key)
         url = f"{member.base_url}/chat/completions"
         headers = {
-            "Authorization": f"Bearer {member.api_key}",
+            "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
         payload = {**body, "model": member.model, "stream": stream}
@@ -172,7 +182,10 @@ class UpstreamClient:
         system, messages = extract_system_from_openai(body.get("messages", []))
         request_timeout = httpx.Timeout(timeout) if timeout is not None else None
         url = f"{member.base_url.rstrip('/')}/v1/messages"
-        headers = build_anthropic_headers(member.api_key)
+        api_key = member.api_key
+        if member.omp_provider:
+            api_key = await resolve_omp_credentials(member.omp_provider, member.api_key)
+        headers = build_anthropic_headers(api_key)
         payload = build_anthropic_messages_request(
             model=member.model,
             messages=messages,
@@ -289,6 +302,55 @@ class UpstreamClient:
 
         # The Codex endpoint always returns SSE, even for non-streaming calls.
         # Aggregate the raw chunks into one response.
+        raw_stream = self._stream_chat_completion(
+            url, headers, payload, request_timeout,
+            label=member.label, phase=phase,
+        )
+        chunks = [chunk async for chunk in raw_stream]
+        return normalize_codex_response(chunks, member.model)
+
+    async def _openai_responses_dispatch(
+        self,
+        member: PanelMember,
+        body: dict[str, Any],
+        *,
+        stream: bool,
+        timeout: float | None = None,
+        phase: str | None = None,
+    ) -> dict[str, Any] | AsyncIterator[dict[str, Any]]:
+        """OpenAI Responses API transport (/v1/responses) with plain Bearer auth.
+
+        For providers like Sakana that require the Responses API wire format
+        instead of Chat Completions.  Reuses the generic Codex normalizers
+        (normalize_codex_stream_chunk / normalize_codex_response) since they
+        parse the standard Responses API SSE event shape, not anything
+        Codex-specific.
+        """
+        system, messages = extract_system_from_openai(body.get("messages", []))
+        url = f"{member.base_url.rstrip('/')}/responses"
+        headers = build_responses_api_headers(member.api_key)
+        payload: dict[str, Any] = {
+            "model": member.model,
+            "input": messages,
+            "stream": True,  # Responses API always streams upstream
+        }
+        if system:
+            payload["instructions"] = system
+        max_tokens = body.get("max_tokens")
+        if max_tokens:
+            payload["max_output_tokens"] = max_tokens
+        request_timeout = httpx.Timeout(timeout) if timeout is not None else None
+
+        if stream:
+            raw = self._stream_chat_completion(
+                url, headers, payload, request_timeout,
+                label=member.label, phase=phase,
+            )
+            return self._normalize_stream(
+                raw, normalize_codex_stream_chunk, member.model
+            )
+
+        # Non-streaming: collect SSE chunks and merge into one response.
         raw_stream = self._stream_chat_completion(
             url, headers, payload, request_timeout,
             label=member.label, phase=phase,
