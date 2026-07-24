@@ -28,29 +28,187 @@ logger = logging.getLogger(__name__)
 
 
 # Default input context budget (tokens) when PanelMember.max_input_tokens
-# is not set. The canonical source of truth for each model's context window
-# is the per-member `max_input_tokens` field in openfusion.yaml. The
-# fallback here is intentionally a single constant rather than a per-model
-# lookup table: deployments own their own budget decisions.
+# is not set and the model name is not in _MODEL_CONTEXT_TOKENS.
 _FALLBACK_CONTEXT_TOKENS = 131072
 # Reserve for the model's reply. The L2 packet itself is allowed to fill
 # (context - this) tokens; output is capped separately by panel_max_tokens.
 _OUTPUT_RESERVE_TOKENS = 4096
 # Rough chars-per-token for budget math when exact tokenizer isn't available.
-# Underestimates for code, overestimates for English — conservative either way.
+# Underestimates for code, overestimates for English ??conservative either way.
 _CHARS_PER_TOKEN = 4
+
+# Per-model input context windows (tokens). Used as a fallback when
+# PanelMember.max_input_tokens is not configured, so deployments still get
+# sensible direct truncation without manually curating every member.
+# Keys are matched as lowercase substrings against member.model.
+_MODEL_CONTEXT_TOKENS: dict[str, int] = {
+    # Anthropic
+    "claude-3-5-sonnet": 200000,
+    "claude-sonnet-5": 200000,
+    "claude-4": 200000,
+    "claude-opus-5": 200000,
+    "claude-3-haiku": 200000,
+    # OpenAI
+    "gpt-4o": 128000,
+    "gpt-4.1": 1000000,
+    "gpt-4-turbo": 128000,
+    "gpt-3.5-turbo": 16385,
+    # Google
+    "gemini-1.5-pro": 2097152,
+    "gemini-1.5-flash": 1048576,
+    "gemini-2": 1048576,
+    # Zhipu / GLM
+    "glm-5.2": 131072,
+    "glm-4-plus": 131072,
+    "glm-4v": 8192,
+    # MiniMax
+    "minimax-m3": 1000000,
+    "minimax-text-01": 1000000,
+    # DeepSeek
+    "deepseek-v4-pro": 1000000,
+    "deepseek-v3": 64000,
+    "deepseek-r1": 64000,
+    # Alibaba
+    "qwen3": 128000,
+    "qwen2.5": 131072,
+    "qwen-max": 32000,
+    # OpenRouter / generic proxies
+    "claude": 200000,
+    "gemini": 1048576,
+}
 
 
 def resolve_member_context_tokens(member: "PanelMember") -> int:
     """Resolve the input context budget (tokens) for a panel member.
 
-    Only PanelMember.max_input_tokens is honored. There is no per-model
-    lookup table by design: every deployment declares its own per-member
-    budgets in openfusion.yaml. When unset, falls back to _FALLBACK_CONTEXT_TOKENS.
+    Priority:
+      1. PanelMember.max_input_tokens (explicit deployment config)
+      2. _MODEL_CONTEXT_TOKENS lookup by model name substring
+      3. _FALLBACK_CONTEXT_TOKENS
     """
     if member.max_input_tokens is not None:
         return member.max_input_tokens
+    model_lower = member.model.lower()
+    for pattern, tokens in _MODEL_CONTEXT_TOKENS.items():
+        if pattern in model_lower:
+            return tokens
     return _FALLBACK_CONTEXT_TOKENS
+
+
+def _extract_text(content: Any) -> str:
+    """Best-effort text extraction from a message content field."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, dict):
+                t = part.get("text")
+                if isinstance(t, str):
+                    parts.append(t)
+            elif isinstance(part, str):
+                parts.append(part)
+        return "\n".join(parts)
+    return ""
+
+
+def _message_text_length(message: dict[str, Any]) -> int:
+    """Approximate text length of a single message."""
+    return len(_extract_text(message.get("content")))
+
+
+def _truncate_messages_for_member(
+    messages: list[dict[str, Any]],
+    member: "PanelMember",
+    *,
+    output_reserve_tokens: int = _OUTPUT_RESERVE_TOKENS,
+) -> list[dict[str, Any]]:
+    """Return a copy of *messages* truncated to fit *member*'s input context.
+
+    System messages are always preserved. Non-system messages are kept in
+    original order while they fit; if they overflow the budget, the middle
+    messages are replaced with a sentinel that marks the truncation. This
+    keeps the first and last turns, which usually carry the most relevant
+    task framing and final instructions.
+    """
+    if not messages:
+        return []
+
+    ctx_tokens = resolve_member_context_tokens(member)
+    # Reserve headroom for the model's reply plus a small framing overhead.
+    available_chars = max(
+        1024,
+        (ctx_tokens - output_reserve_tokens) * _CHARS_PER_TOKEN - 256,
+    )
+
+    system_messages = [copy.deepcopy(m) for m in messages if m.get("role") == "system"]
+    non_system = [copy.deepcopy(m) for m in messages if m.get("role") != "system"]
+
+    system_chars = sum(_message_text_length(m) for m in system_messages)
+    budget_remaining = max(0, available_chars - system_chars)
+
+    # Fast path: everything fits.
+    total_non_system = sum(_message_text_length(m) for m in non_system)
+    if total_non_system <= budget_remaining:
+        return system_messages + non_system
+
+    # Need to drop some middle messages. Always keep the first and last turn.
+    if len(non_system) <= 2:
+        # Even the first/last pair overflows; truncate each in place by
+        # keeping a head+tail split of their combined text.
+        return _truncate_two_messages(system_messages, non_system, budget_remaining, member.model, ctx_tokens)
+
+    kept: list[dict[str, Any]] = [non_system[0]]
+    budget_remaining -= _message_text_length(non_system[0])
+    tail_candidates = list(reversed(non_system[1:]))
+    tail_kept: list[dict[str, Any]] = []
+    for msg in tail_candidates:
+        cost = _message_text_length(msg)
+        if cost <= budget_remaining:
+            tail_kept.append(msg)
+            budget_remaining -= cost
+        else:
+            break
+    tail_kept.reverse()
+
+    if not tail_kept:
+        # First message alone consumed the budget; fall back to head+tail
+        # truncation of the first/last pair.
+        return _truncate_two_messages(
+            system_messages, non_system, max(0, available_chars - system_chars),
+            member.model, ctx_tokens,
+        )
+
+    sentinel = {
+        "role": "user",
+        "content": (
+            f"... [context truncated to fit {member.model}'s "
+            f"{ctx_tokens}-token context window; middle messages omitted] ..."
+        ),
+    }
+    return system_messages + kept + [sentinel] + tail_kept
+
+
+def _truncate_two_messages(
+    system_messages: list[dict[str, Any]],
+    non_system: list[dict[str, Any]],
+    budget_chars: int,
+    model: str,
+    ctx_tokens: int,
+) -> list[dict[str, Any]]:
+    """Head+tail truncate a single overflowing message (or first/last pair)."""
+    combined_text = "\n\n".join(_extract_text(m.get("content")) for m in non_system)
+    if len(combined_text) <= budget_chars:
+        return system_messages + non_system
+    keep = max(200, budget_chars - 64)
+    head = keep // 2
+    tail = keep - head
+    truncated = (
+        combined_text[:head]
+        + f"\n\n... [context truncated to fit {model}'s {ctx_tokens}-token context window] ...\n\n"
+        + combined_text[-tail:]
+    )
+    return system_messages + [{"role": "user", "content": truncated}]
 
 
 @dataclass
@@ -215,12 +373,12 @@ def _strip_think(content: str) -> str:
     if "</think>" in content:
         content = content.rsplit("</think>", 1)[1]
     elif "<think>" in content:
-        return ""  # unterminated think block — no answer reached
+        return ""  # unterminated think block ??no answer reached
 
     if "</thought>" in content:
         content = content.rsplit("</thought>", 1)[1]
     elif "<thought>" in content:
-        return ""  # unterminated thought block — no answer reached
+        return ""  # unterminated thought block ??no answer reached
 
     return content.strip()
 
@@ -292,7 +450,15 @@ async def _call_member(
             else:
                 body[key] = value
 
-    # Defensive body cleanup for non-streaming panel calls — see sanitize_upstream_body
+    # Truncate conversation context to fit this member's input context window
+    # before sending it upstream. This keeps each panel member usable even when
+    # the incoming request is larger than its max context, rather than letting
+    # the upstream provider reject the call.
+    raw_messages = body.get("messages")
+    if isinstance(raw_messages, list) and raw_messages:
+        body["messages"] = _truncate_messages_for_member(raw_messages, member)
+
+    # Defensive body cleanup for non-streaming panel calls ??see sanitize_upstream_body
     # in upstream.py for the per-field rationale.
     body = sanitize_upstream_body(body, streaming=False, base_url=member.base_url)
 
@@ -524,13 +690,13 @@ async def gather_panel(
         early: once `quorum` tasks have SUCCEEDED (produced a MemberResponse),
         the rest get `grace_seconds` to finish and are then cancelled with a
         distinct reason (read by _partition_outcomes via the
-        `_openfusion_cancel_reason` task attribute — the same pattern
+        `_openfusion_cancel_reason` task attribute ??the same pattern
         opensquilla uses for its ensemble quorum grace). Failures never count
         toward quorum, so an unreachable quorum degrades to waiting for all.
 
         If gather_panel itself is cancelled (e.g. client disconnect), all
         spawned member tasks are cancelled and drained before the
-        CancelledError propagates — otherwise in-flight HTTP retries keep
+        CancelledError propagates ??otherwise in-flight HTTP retries keep
         burning provider tokens on a request the client no longer cares about.
         """
         if not tasks:
@@ -590,7 +756,7 @@ async def gather_panel(
         # drain so each child finishes its CancelledError before we inspect
         # the done set. Tasks still running but reported as `done` (i.e.
         # finished naturally between the timeout and this line) are left
-        # alone — they may carry real outcomes.
+        # alone ??they may carry real outcomes.
         for task in pending:
             if not task.done():
                 task.cancel()
@@ -763,7 +929,7 @@ async def gather_panel(
         )
 
         # Two-layer failure handling. Default (strict_two_layer=False) drops
-        # failed members and continues with survivors — graceful degradation,
+        # failed members and continues with survivors ??graceful degradation,
         # matching single-layer panel behavior. Strict mode (legacy) hard-fails
         # the entire request when any configured member fails.
         if l1_failures:
@@ -853,7 +1019,7 @@ async def gather_panel(
                 f"to fit a downstream model's context window (target size: ~{target_chars} characters). "
                 "Produce a compressed version of the user's request that preserves all the facts, "
                 "constraints, code blocks, and key details needed to answer it. Keep the same language. "
-                "Do not add commentary, headers, or metadata — output ONLY the compressed request, "
+                "Do not add commentary, headers, or metadata ??output ONLY the compressed request, "
                 f"aiming for under {target_chars} characters.\n\n"
                 "---- USER REQUEST ----\n"
                 f"{user_msg}\n"
@@ -961,7 +1127,7 @@ async def gather_panel(
             if user_budget < 512:
                 # L1 expert answers alone exceed the model's input context.
                 # Force a minimum user slot by truncating L1 to half its size
-                # — extreme corner case, log a warning.
+                # ??extreme corner case, log a warning.
                 logger.warning(
                     "OpenFusion 1M MoA L2 fit: L1 expert answers (%d chars) leave "
                     "<512 chars for the user task in model=%s ctx=%d. Truncating L1.",
@@ -1007,7 +1173,7 @@ async def gather_panel(
             # native tool calling or returning 422s.
             member_body.pop("tools", None)
             member_body.pop("tool_choice", None)
-            # Defensive body cleanup for non-streaming L2 calls — see sanitize_upstream_body
+            # Defensive body cleanup for non-streaming L2 calls ??see sanitize_upstream_body
             # in upstream.py for the per-field rationale.
             member_body = sanitize_upstream_body(
                 member_body, streaming=False, base_url=member.base_url
@@ -1045,7 +1211,7 @@ async def gather_panel(
             len(l2_responses), len(l2_failures), len(l2_responses) + len(l2_failures),
         )
 
-        # Two-layer L2 failure handling — symmetric with L1 above.
+        # Two-layer L2 failure handling ??symmetric with L1 above.
         # Default (strict_two_layer=False) drops failures, continues with survivors.
         # Strict mode (legacy) hard-fails the entire request.
         if l2_failures:
@@ -1134,3 +1300,5 @@ async def gather_panel(
             remaining_rounds -= 1
 
     return result
+
+

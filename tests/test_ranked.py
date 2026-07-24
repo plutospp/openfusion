@@ -516,3 +516,99 @@ def test_build_anthropic_messages_request_accepts_list_system() -> None:
         max_tokens=50,
     )
     assert payload["system"] == [{"type": "text", "text": "You are Claude Code"}]
+
+
+def test_resolve_member_context_tokens_prefers_explicit_max_input_tokens() -> None:
+    from openfusion.config import PanelMember
+    from openfusion.panel import resolve_member_context_tokens
+
+    member = PanelMember(base_url="http://x", api_key="k", model="gpt-4o", max_input_tokens=8000)
+    assert resolve_member_context_tokens(member) == 8000
+
+
+def test_resolve_member_context_tokens_falls_back_to_model_lookup() -> None:
+    from openfusion.config import PanelMember
+    from openfusion.panel import _MODEL_CONTEXT_TOKENS, resolve_member_context_tokens
+
+    member = PanelMember(base_url="http://x", api_key="k", model="claude-sonnet-5")
+    expected = _MODEL_CONTEXT_TOKENS["claude-sonnet-5"]
+    assert resolve_member_context_tokens(member) == expected
+
+
+def test_resolve_member_context_tokens_unknown_model_uses_fallback() -> None:
+    from openfusion.config import PanelMember
+    from openfusion.panel import _FALLBACK_CONTEXT_TOKENS, resolve_member_context_tokens
+
+    member = PanelMember(base_url="http://x", api_key="k", model="unknown-model-v99")
+    assert resolve_member_context_tokens(member) == _FALLBACK_CONTEXT_TOKENS
+
+
+def test_truncate_messages_keeps_all_when_under_budget() -> None:
+    from openfusion.config import PanelMember
+    from openfusion.panel import _truncate_messages_for_member
+
+    member = PanelMember(base_url="http://x", api_key="k", model="gpt-4o")
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello"},
+    ]
+    result = _truncate_messages_for_member(messages, member)
+    assert result == messages
+
+
+def test_truncate_messages_drops_middle_when_over_budget() -> None:
+    from openfusion.config import PanelMember
+    from openfusion.panel import _truncate_messages_for_member
+
+    member = PanelMember(base_url="http://x", api_key="k", model="gpt-3.5-turbo")
+    # gpt-3.5-turbo context is 16k; reserve 4k => ~48k chars. Use a long middle
+    # message to force truncation while keeping headroom small.
+    messages = [
+        {"role": "system", "content": "system instruction"},
+        {"role": "user", "content": "first question"},
+        {"role": "assistant", "content": "x" * 50000},
+        {"role": "user", "content": "final instruction"},
+    ]
+    result = _truncate_messages_for_member(
+        messages, member, output_reserve_tokens=15000
+    )
+    assert result[0] == messages[0]
+    assert result[1] == messages[1]
+    assert result[-1] == messages[-1]
+    assert any("truncated" in m.get("content", "") for m in result)
+
+
+def test_truncate_messages_preserves_system_messages() -> None:
+    from openfusion.config import PanelMember
+    from openfusion.panel import _truncate_messages_for_member
+
+    member = PanelMember(base_url="http://x", api_key="k", model="gpt-3.5-turbo")
+    messages = [
+        {"role": "system", "content": "sys1"},
+        {"role": "user", "content": "x" * 60000},
+        {"role": "system", "content": "sys2"},
+        {"role": "user", "content": "last"},
+    ]
+    result = _truncate_messages_for_member(
+        messages, member, output_reserve_tokens=15000
+    )
+    system_contents = [m["content"] for m in result if m["role"] == "system"]
+    assert "sys1" in system_contents
+    assert "sys2" in system_contents
+
+
+def test_truncate_messages_handles_content_list() -> None:
+    from openfusion.config import PanelMember
+    from openfusion.panel import _extract_text, _truncate_messages_for_member
+
+    member = PanelMember(base_url="http://x", api_key="k", model="gpt-3.5-turbo")
+    messages = [
+        {"role": "user", "content": [{"type": "text", "text": "x" * 60000}]},
+    ]
+    assert _extract_text(messages[0]["content"]) == "x" * 60000
+    result = _truncate_messages_for_member(
+        messages, member, output_reserve_tokens=15000
+    )
+    assert len(result) == 1
+    assert "truncated" in result[0]["content"]
