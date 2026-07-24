@@ -199,7 +199,7 @@ def test_actual_openfusion_config(monkeypatch: pytest.MonkeyPatch) -> None:
     # L1 = 1M-context models (deepseek, xiaomi, MiniMax-M3, gemini-3.6-flash,
     # kimi-for-coding-highspeed, qwen3.7-plus)
     assert [m.model for m in config.layer1_panel] == [
-        "deepseek-v4-pro",
+        "deepseek/deepseek-v4-pro",
         "xiaomi/mimo-v2.5-pro",
         "MiniMax-M3",
         "gemini-3.6-flash",
