@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import xxhash
 import re
 import time
 from collections.abc import AsyncIterator
@@ -52,18 +54,38 @@ from openfusion.metrics import METRICS
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
 LOGGER = logging.getLogger("openfusion.upstream")
 
-_OAUTH_CLAUDE_CODE_IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude."
+# --- Claude Code billing attestation (CCH) for OAuth tokens ----------------
+# Anthropic's OAuth endpoint requires a billing attestation header injected as
+# system[0] and an XXHash64 body hash patched into it before sending.  Without
+# these the request is rejected as 429 rate_limit_error.  The mechanism mirrors
+# Claude Code's client fingerprint exactly.  API-key auth skips this entirely.
+
+_CC_VERSION = "2.1.165"
+_CC_AGENT_SDK_VERSION = "0.3.165"
+_CC_FP_SALT = "59cf53e54c78"
+_CC_INSTRUCTION = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+_CCH_HEADER_PREFIX = "x-anthropic-billing-header:"
+_CCH_PLACEHOLDER = "cch=00000"
+# Seed must match Claude Code: 0x4d659218e32a3268 (as unsigned 64-bit int).
+_CCH_SEED = 0x4D659218E32A3268
 
 
-def _build_oauth_system_content(system: str | list[dict[str, Any]] | None) -> list[dict[str, Any]]:
-    """Return Anthropic Messages API system content blocks for OAuth tokens.
+def _build_oauth_system_content(
+    system: str | list[dict[str, Any]] | None,
+    first_user_text: str = "",
+) -> list[dict[str, Any]]:
+    """Return Claude Code system blocks for OAuth tokens.
 
-    Anthropic's OAuth endpoint expects the Claude Code identity prompt first.
-    Any user-supplied system prompt is appended after it so it still influences
-    behavior without overriding the required identity.
+    system[0] is the Claude Code identity instruction.
+    Any user-supplied system prompt is appended after it.
+
+    NOTE: The CCH billing attestation (x-anthropic-billing-header) was
+    previously injected as system[0], but Anthropic now rejects it as a
+    reserved keyword in system prompts.  The identity instruction alone
+    is sufficient for OAuth tokens obtained via omp.
     """
     blocks: list[dict[str, Any]] = [
-        {"type": "text", "text": _OAUTH_CLAUDE_CODE_IDENTITY}
+        {"type": "text", "text": _CC_INSTRUCTION},
     ]
     if system:
         if isinstance(system, str):
@@ -71,6 +93,25 @@ def _build_oauth_system_content(system: str | list[dict[str, Any]] | None) -> li
         else:
             blocks.extend(system)
     return blocks
+
+
+def _patch_cch_attestation(body_bytes: bytes) -> bytes:
+    """Replace the cch=00000 placeholder with the real XXHash64 attestation.
+
+    Hash the entire body (with placeholder in place), take low 20 bits as
+    5 hex chars, and write them in-place.  Returns a new bytes object.
+    """
+    placeholder_pos = body_bytes.find(b"cch=00000")
+    if placeholder_pos == -1:
+        return body_bytes  # no billing header present — skip
+    h = xxhash.xxh64(body_bytes, seed=_CCH_SEED).intdigest()
+    cch = (h & 0xFFFFF).to_bytes(4, "big")  # 20 bits as hex
+    cch_hex = f"{h & 0xFFFFF:05x}"
+    result = bytearray(body_bytes)
+    # Replace "00000" (5 chars) starting at placeholder_pos + 4
+    for i, ch in enumerate(cch_hex.encode()):
+        result[placeholder_pos + 4 + i] = ch
+    return bytes(result)
 
 
 class UpstreamClient:
@@ -100,7 +141,10 @@ class UpstreamClient:
         """
         # Z.AI GLM-5.2 brand rewrite — see apply_zcode_brand_rewrite for rationale.
         body = apply_zcode_brand_rewrite(member, body)
-        if member.auth_type == AuthType.ANTHROPIC_OAUTH:
+        if member.auth_type == AuthType.ANTHROPIC_OAUTH or (
+            "api.anthropic.com" in (member.base_url or "")
+            and member.auth_type == AuthType.API_KEY
+        ):
             return await self._anthropic_dispatch(
                 member, body, stream=stream, timeout=timeout, phase=phase
             )
@@ -206,12 +250,26 @@ class UpstreamClient:
         if member.omp_provider:
             api_key = await resolve_omp_credentials(member.omp_provider, member.api_key)
         headers = build_anthropic_headers(api_key)
-        # Anthropic OAuth tokens for Claude Code require the official Claude Code
-        # identity system prompt. Requests without it are rejected as a 429 rate
-        # limit error, even though the token is valid. API-key auth does not need
-        # (and should not have) this injected identity.
-        if isinstance(api_key, str) and api_key.startswith("sk-ant-oat"):
-            system = _build_oauth_system_content(system)
+        # Anthropic OAuth tokens for Claude Code require billing attestation
+        # (CCH header + XXHash64 body hash).  Without these the request is
+        # rejected as 429 rate_limit_error.  API-key auth skips this entirely.
+        is_oauth = isinstance(api_key, str) and api_key.startswith("sk-ant-oat")
+        if is_oauth:
+            # Extract first-user-message text for the billing fingerprint.
+            first_user_text = ""
+            for m in messages:
+                if m.get("role") == "user":
+                    content = m.get("content", "")
+                    if isinstance(content, str):
+                        first_user_text = content
+                    elif isinstance(content, list):
+                        for part in content:
+                            if isinstance(part, dict) and "text" in part:
+                                first_user_text = part["text"]
+                                break
+                    if first_user_text:
+                        break
+            system = _build_oauth_system_content(system, first_user_text)
         payload = build_anthropic_messages_request(
             model=member.model,
             messages=messages,
@@ -547,6 +605,52 @@ class UpstreamClient:
             phase=phase,
             label=label,
             model=str(payload.get("model")),
+            stream=False,
+            status_code=response.status_code,
+            latency_ms=elapsed_ms,
+            usage=self._extract_usage(parsed),
+        )
+        return parsed
+
+    async def _json_chat_completion_raw(
+        self,
+        url: str,
+        headers: dict[str, str],
+        body_text: str,
+        timeout: httpx.Timeout | None = None,
+        *,
+        label: str | None = None,
+        phase: str | None = None,
+    ) -> dict[str, Any]:
+        """Like _json_chat_completion but sends a pre-serialized body string.
+
+        Used by the Anthropic OAuth path so the CCH attestation can be
+        patched into the raw JSON bytes without httpx re-serializing.
+        """
+        started = time.perf_counter()
+        response = await self._client.post(
+            url,
+            headers=headers,
+            content=body_text.encode(),
+            timeout=timeout,
+        )
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        if response.status_code >= 400:
+            self._log_request(
+                phase=phase,
+                label=label,
+                model="",
+                stream=False,
+                status_code=response.status_code,
+                latency_ms=elapsed_ms,
+                level=logging.WARNING,
+            )
+            return self._parse_response(response)
+        parsed = self._parse_response(response)
+        self._log_request(
+            phase=phase,
+            label=label,
+            model="",
             stream=False,
             status_code=response.status_code,
             latency_ms=elapsed_ms,

@@ -485,7 +485,8 @@ def test_oauth_system_content_includes_identity_and_appends_str() -> None:
     from openfusion.upstream import _build_oauth_system_content
 
     result = _build_oauth_system_content("Be helpful")
-    assert result[0]["text"] == "You are Claude Code, Anthropic's official CLI for Claude."
+    # 2 blocks: Claude Code instruction + user system.
+    assert "You are a Claude agent" in result[0]["text"]
     assert result[1] == {"type": "text", "text": "Be helpful"}
 
 
@@ -493,16 +494,18 @@ def test_oauth_system_content_identity_only_for_none() -> None:
     from openfusion.upstream import _build_oauth_system_content
 
     result = _build_oauth_system_content(None)
+    # 1 block: Claude Code instruction only.
     assert len(result) == 1
-    assert result[0]["text"] == "You are Claude Code, Anthropic's official CLI for Claude."
+    assert "You are a Claude agent" in result[0]["text"]
 
 
 def test_oauth_system_content_appends_blocks() -> None:
     from openfusion.upstream import _build_oauth_system_content
 
     result = _build_oauth_system_content([{"type": "text", "text": "foo"}])
+    # 2 blocks: Claude Code instruction + user list.
     assert len(result) == 2
-    assert result[0]["text"] == "You are Claude Code, Anthropic's official CLI for Claude."
+    assert "You are a Claude agent" in result[0]["text"]
     assert result[1] == {"type": "text", "text": "foo"}
 
 
