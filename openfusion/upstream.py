@@ -52,6 +52,26 @@ from openfusion.metrics import METRICS
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
 LOGGER = logging.getLogger("openfusion.upstream")
 
+_OAUTH_CLAUDE_CODE_IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude."
+
+
+def _build_oauth_system_content(system: str | list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Return Anthropic Messages API system content blocks for OAuth tokens.
+
+    Anthropic's OAuth endpoint expects the Claude Code identity prompt first.
+    Any user-supplied system prompt is appended after it so it still influences
+    behavior without overriding the required identity.
+    """
+    blocks: list[dict[str, Any]] = [
+        {"type": "text", "text": _OAUTH_CLAUDE_CODE_IDENTITY}
+    ]
+    if system:
+        if isinstance(system, str):
+            blocks.append({"type": "text", "text": system})
+        else:
+            blocks.extend(system)
+    return blocks
+
 
 class UpstreamClient:
     """HTTP client wrapper for panel members and judge calls."""
@@ -186,6 +206,12 @@ class UpstreamClient:
         if member.omp_provider:
             api_key = await resolve_omp_credentials(member.omp_provider, member.api_key)
         headers = build_anthropic_headers(api_key)
+        # Anthropic OAuth tokens for Claude Code require the official Claude Code
+        # identity system prompt. Requests without it are rejected as a 429 rate
+        # limit error, even though the token is valid. API-key auth does not need
+        # (and should not have) this injected identity.
+        if isinstance(api_key, str) and api_key.startswith("sk-ant-oat"):
+            system = _build_oauth_system_content(system)
         payload = build_anthropic_messages_request(
             model=member.model,
             messages=messages,
@@ -691,8 +717,9 @@ def sanitize_upstream_body(
       (Gemini rejects the unknown name; its thinking config lives in
       ``generationConfig.thinkingConfig``).
     - For Qwen on Aliyun MaaS (``*.maas.aliyuncs.com`` + model contains ``qwen``):
-      forces ``enable_thinking`` to ``True`` (the token-plan endpoint rejects
-      ``enable_thinking=False``).
+      pops a top-level ``thinking`` field and forces ``enable_thinking`` to ``True``
+      (the token-plan endpoint rejects ``enable_thinking=False``; a ``thinking``
+      field would be translated to ``enable_thinking=False`` by the API).
 
     Mutates *body* in-place and returns it so callers can chain:
     ``body = sanitize_upstream_body(body, streaming=False, base_url=member.base_url)``.
@@ -711,6 +738,7 @@ def sanitize_upstream_body(
         if any(_host_matches(base_url, h) for h in _GOOGLE_HOSTS):
             body.pop("thinking", None)
         elif _is_qwen_aliyun_target(base_url, body.get("model")):
+            body.pop("thinking", None)
             body["enable_thinking"] = True
     return body
 

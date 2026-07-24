@@ -27,7 +27,7 @@ def build_anthropic_messages_request(
     *,
     model: str,
     messages: list[dict[str, Any]],
-    system: str | None = None,
+    system: str | list[dict[str, Any]] | None = None,
     max_tokens: int | None = None,
     stream: bool = False,
 ) -> dict[str, Any]:

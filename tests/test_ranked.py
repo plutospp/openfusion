@@ -463,3 +463,56 @@ def test_sanitize_no_base_url_skips_host_quirks() -> None:
     assert result["enable_thinking"] is False
     assert result.get("thinking") == {"x": 1}
 
+
+def test_sanitize_strips_thinking_and_forces_enable_thinking_for_qwen() -> None:
+    """Qwen on Aliyun MaaS must have thinking stripped AND enable_thinking forced."""
+    from openfusion.upstream import sanitize_upstream_body
+
+    body = {
+        "model": "qwen3.8-max-preview",
+        "thinking": {"type": "disabled"},
+        "messages": [],
+    }
+    result = sanitize_upstream_body(
+        body,
+        streaming=False,
+        base_url="https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+    )
+    assert "thinking" not in result
+    assert result["enable_thinking"] is True
+
+def test_oauth_system_content_includes_identity_and_appends_str() -> None:
+    from openfusion.upstream import _build_oauth_system_content
+
+    result = _build_oauth_system_content("Be helpful")
+    assert result[0]["text"] == "You are Claude Code, Anthropic's official CLI for Claude."
+    assert result[1] == {"type": "text", "text": "Be helpful"}
+
+
+def test_oauth_system_content_identity_only_for_none() -> None:
+    from openfusion.upstream import _build_oauth_system_content
+
+    result = _build_oauth_system_content(None)
+    assert len(result) == 1
+    assert result[0]["text"] == "You are Claude Code, Anthropic's official CLI for Claude."
+
+
+def test_oauth_system_content_appends_blocks() -> None:
+    from openfusion.upstream import _build_oauth_system_content
+
+    result = _build_oauth_system_content([{"type": "text", "text": "foo"}])
+    assert len(result) == 2
+    assert result[0]["text"] == "You are Claude Code, Anthropic's official CLI for Claude."
+    assert result[1] == {"type": "text", "text": "foo"}
+
+
+def test_build_anthropic_messages_request_accepts_list_system() -> None:
+    from openfusion.auth import build_anthropic_messages_request
+
+    payload = build_anthropic_messages_request(
+        model="claude-sonnet-5",
+        messages=[{"role": "user", "content": "hi"}],
+        system=[{"type": "text", "text": "You are Claude Code"}],
+        max_tokens=50,
+    )
+    assert payload["system"] == [{"type": "text", "text": "You are Claude Code"}]
