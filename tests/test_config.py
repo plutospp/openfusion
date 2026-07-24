@@ -189,10 +189,11 @@ def test_actual_openfusion_config(monkeypatch: pytest.MonkeyPatch) -> None:
     assert config.judge.model == "qwen3.8-max-preview"
     assert config.judge.transport == JudgeTransport.CHAT_COMPLETIONS
     assert config.judge.omp_provider is None
-    # Panel's claude member resolves its bearer credential live via omp
-    # (static CLAUDE_ACCESS_TOKEN is fallback-only); confirm the field made it through.
+    # Claude now uses the static CLAUDE_ACCESS_TOKEN directly (copied from
+    # omp token anthropic); it no longer resolves through omp at runtime.
     panel_by_label = {m.label: m for m in config.panel}
-    assert panel_by_label["claude"].omp_provider == "anthropic"
+    assert panel_by_label["claude"].omp_provider is None
+    assert panel_by_label["claude"].auth_type == AuthType.API_KEY
     assert panel_by_label["kimi-highspeed"].omp_provider is None
     assert panel_by_label["qwen37"].model == "qwen3.7-plus"
     # Two-layer 1M MoA structure
@@ -206,16 +207,16 @@ def test_actual_openfusion_config(monkeypatch: pytest.MonkeyPatch) -> None:
         "kimi-for-coding-highspeed",
         "qwen3.7-plus",
     ]
-    # L2 = refiner models (glm, claude via anthropic_oauth, fugu-ultra via
-    # openai_responses, kimi-k3 via Kimi Coding API)
+    # L2 = refiner models (glm, claude via static CLAUDE_ACCESS_TOKEN,
+    # kimi-k3 via Kimi Coding API)
     assert [m.model for m in config.layer2_panel] == [
         "glm-5.2",
         "claude-sonnet-5",
         "kimi-k3",
     ]
     l2_by_label = {m.label: m for m in config.layer2_panel}
-    assert l2_by_label["l2-claude"].auth_type == AuthType.ANTHROPIC_OAUTH
-    assert l2_by_label["l2-claude"].omp_provider == "anthropic"
+    assert l2_by_label["l2-claude"].auth_type == AuthType.API_KEY
+    assert l2_by_label["l2-claude"].omp_provider is None
     assert l2_by_label["l2-kimi"].auth_type == AuthType.API_KEY
     assert l2_by_label["l2-kimi"].omp_provider is None
     assert l2_by_label["l2-kimi"].base_url == "https://api.kimi.com/coding/v1"
