@@ -193,13 +193,13 @@ def test_actual_openfusion_config(monkeypatch: pytest.MonkeyPatch) -> None:
     # (static CLAUDE_ACCESS_TOKEN is fallback-only); confirm the field made it through.
     panel_by_label = {m.label: m for m in config.panel}
     assert panel_by_label["claude"].omp_provider == "anthropic"
-    assert panel_by_label["kimi-highspeed"].omp_provider == "kimi-code"
+    assert panel_by_label["kimi-highspeed"].omp_provider is None
     assert panel_by_label["qwen37"].model == "qwen3.7-plus"
     # Two-layer 1M MoA structure
     # L1 = 1M-context models (deepseek, xiaomi, MiniMax-M3, gemini-3.6-flash,
     # kimi-for-coding-highspeed, qwen3.7-plus)
     assert [m.model for m in config.layer1_panel] == [
-        "deepseek/deepseek-v4-pro",
+        "deepseek-v4-pro",
         "xiaomi/mimo-v2.5-pro",
         "MiniMax-M3",
         "gemini-3.6-flash",
@@ -211,20 +211,14 @@ def test_actual_openfusion_config(monkeypatch: pytest.MonkeyPatch) -> None:
     assert [m.model for m in config.layer2_panel] == [
         "glm-5.2",
         "claude-sonnet-5",
-        "fugu-ultra",
         "kimi-k3",
     ]
     l2_by_label = {m.label: m for m in config.layer2_panel}
     assert l2_by_label["l2-claude"].auth_type == AuthType.ANTHROPIC_OAUTH
     assert l2_by_label["l2-claude"].omp_provider == "anthropic"
-    assert l2_by_label["l2-fugu-ultra"].auth_type == AuthType.OPENAI_RESPONSES
-    assert l2_by_label["l2-fugu-ultra"].base_url == "https://api.sakana.ai/v1"
     assert l2_by_label["l2-kimi"].auth_type == AuthType.API_KEY
-    assert l2_by_label["l2-kimi"].omp_provider == "kimi-code"
-    assert (
-        l2_by_label["l2-kimi"].base_url
-        == "https://api.kimi.com/coding/v1"
-    )
+    assert l2_by_label["l2-kimi"].omp_provider is None
+    assert l2_by_label["l2-kimi"].base_url == "https://api.kimi.com/coding/v1"
     assert config.cost_controls.panel_max_tokens == 65536
     assert config.cost_controls.judge_max_tokens == 65536
 
