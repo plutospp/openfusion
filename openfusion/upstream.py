@@ -677,7 +677,9 @@ def extract_response_usage(payload: dict[str, Any]) -> dict[str, float] | None:
     return result or None
 
 
-def sanitize_upstream_body(body: dict[str, Any], *, streaming: bool) -> dict[str, Any]:
+def sanitize_upstream_body(
+    body: dict[str, Any], *, streaming: bool, base_url: str | None = None
+) -> dict[str, Any]:
     """Strip provider-quirk fields that cause strict upstream validators to reject requests.
 
     - Pops ``stream_options`` when *not* streaming (nemotron/NVIDIA NIM rejects this
@@ -685,15 +687,31 @@ def sanitize_upstream_body(body: dict[str, Any], *, streaming: bool) -> dict[str
     - Pops ``store`` unconditionally (Mistral strict validators reject this field).
     - When ``max_completion_tokens`` is present, pops ``max_tokens`` (deepseek-v4/
       BytePlus rejects requests that carry both fields simultaneously).
+    - For Google hosts (``*.googleapis.com``): pops a top-level ``thinking`` field
+      (Gemini rejects the unknown name; its thinking config lives in
+      ``generationConfig.thinkingConfig``).
+    - For Qwen on Aliyun MaaS (``*.maas.aliyuncs.com`` + model contains ``qwen``):
+      forces ``enable_thinking`` to ``True`` (the token-plan endpoint rejects
+      ``enable_thinking=False``).
 
     Mutates *body* in-place and returns it so callers can chain:
-    ``body = sanitize_upstream_body(body, streaming=False)``.
+    ``body = sanitize_upstream_body(body, streaming=False, base_url=member.base_url)``.
+
+    ``base_url`` is optional: judge/aggregator paths that don't target a specific
+    panel member pass ``None`` and skip the host-aware quirks.
     """
     if not streaming:
         body.pop("stream_options", None)
     body.pop("store", None)
     if "max_completion_tokens" in body:
         body.pop("max_tokens", None)
+
+    # Host-aware quirks (see _GOOGLE_HOSTS / _is_qwen_aliyun_target below).
+    if base_url:
+        if any(_host_matches(base_url, h) for h in _GOOGLE_HOSTS):
+            body.pop("thinking", None)
+        elif _is_qwen_aliyun_target(base_url, body.get("model")):
+            body["enable_thinking"] = True
     return body
 
 # ---------------------------------------------------------------------------
@@ -726,6 +744,25 @@ def _host_matches(base_url: str, host: str) -> bool:
     except Exception:  # noqa: BLE001 — urlparse never raises, but guard anyway
         return False
     return bool(netloc) and (netloc == host or netloc.endswith("." + host))
+
+
+# ---------------------------------------------------------------------------
+# Host-aware request-sanitization targets
+#
+# Google's Gemini endpoint rejects an unknown top-level ``thinking`` field (its
+# thinking config lives in ``generationConfig.thinkingConfig``). Qwen on Aliyun
+# MaaS's token-plan endpoint rejects ``enable_thinking=False`` and only accepts
+# ``True``. Both are gated conjunctively on host (and model for Qwen) so
+# unrelated routes are left untouched.
+_GOOGLE_HOSTS = ("googleapis.com",)
+_QWEN_ALIYUN_HOSTS = ("maas.aliyuncs.com",)
+
+
+def _is_qwen_aliyun_target(base_url: str, model: Any) -> bool:
+    """Conjunctive: Aliyun MaaS host *and* a Qwen model - the only enable_thinking trigger."""
+    if "qwen" not in str(model or "").lower():
+        return False
+    return any(_host_matches(base_url, h) for h in _QWEN_ALIYUN_HOSTS)
 
 
 def _is_zcode_glm52_target(member: PanelMember) -> bool:

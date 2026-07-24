@@ -50,6 +50,7 @@ interface ProgressState {
   completed: number;
   failed: number;
   streaming: boolean;
+  modelStatus: Record<string, "pending" | "ok" | "failed">;
 }
 
 export default function App() {
@@ -225,21 +226,30 @@ export default function App() {
 
   function handleProgress(e: ProgressEvent) {
     if (e.stage === "panel") {
+      const models = e.models || [];
       setProgress({
         stage: "panel",
-        models: e.models || [],
+        models,
         judge: e.judge ?? null,
-        total: e.total || (e.models ? e.models.length : 0),
+        total: e.total || (models.length || 0),
         completed: 0,
         failed: 0,
         streaming: false,
+        modelStatus: Object.fromEntries(models.map((m) => [m, "pending" as const])),
       });
     } else if (e.stage === "panel_member") {
-      setProgress((p) =>
-        p
-          ? { ...p, completed: e.completed ?? p.completed, failed: p.failed + (e.ok ? 0 : 1) }
-          : p,
-      );
+      setProgress((p) => {
+        if (!p) return p;
+        const next = {
+          ...p,
+          completed: e.completed ?? p.completed,
+          failed: p.failed + (e.ok ? 0 : 1),
+        };
+        if (e.model) {
+          next.modelStatus = { ...p.modelStatus, [e.model]: e.ok ? "ok" : "failed" };
+        }
+        return next;
+      });
     } else if (e.stage === "synthesis" || e.stage === "vote" || e.stage === "ranked") {
       setProgress((p) => (p ? { ...p, stage: "synthesis", judge: e.judge ?? p.judge } : p));
     }
@@ -644,19 +654,20 @@ function ProgressPanel({ progress }: { progress: ProgressState }) {
         </Step>
         {progress.models.length > 0 && (
           <div className="flex flex-wrap gap-1.5 pl-6">
-            {progress.models.map((m, i) => (
-              <span
-                key={i}
-                className={
-                  "rounded-md border px-2 py-0.5 text-xs " +
-                  (i < progress.completed
-                    ? "bg-accent text-accent-foreground"
-                    : "text-muted-foreground")
-                }
-              >
-                {m}
-              </span>
-            ))}
+            {progress.models.map((m, i) => {
+              const status = progress.modelStatus[m] ?? "pending";
+              const chipClass =
+                status === "ok"
+                  ? "bg-green-100 text-green-700 border-green-200"
+                  : status === "failed"
+                    ? "bg-red-100 text-red-700 border-red-200"
+                    : "text-muted-foreground";
+              return (
+                <span key={i} className={"rounded-md border px-2 py-0.5 text-xs " + chipClass}>
+                  {m}
+                </span>
+              );
+            })}
           </div>
         )}
         <Step active={progress.stage === "synthesis" && !progress.streaming} done={progress.streaming}>

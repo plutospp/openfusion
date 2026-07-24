@@ -294,7 +294,7 @@ async def _call_member(
 
     # Defensive body cleanup for non-streaming panel calls — see sanitize_upstream_body
     # in upstream.py for the per-field rationale.
-    body = sanitize_upstream_body(body, streaming=False)
+    body = sanitize_upstream_body(body, streaming=False, base_url=member.base_url)
 
     deadline = asyncio.get_running_loop().time() + timeout
     attempt = 0
@@ -1009,7 +1009,9 @@ async def gather_panel(
             member_body.pop("tool_choice", None)
             # Defensive body cleanup for non-streaming L2 calls — see sanitize_upstream_body
             # in upstream.py for the per-field rationale.
-            member_body = sanitize_upstream_body(member_body, streaming=False)
+            member_body = sanitize_upstream_body(
+                member_body, streaming=False, base_url=member.base_url
+            )
             return member_body
 
         # Wave 2: Run Layer 2 models. Each L2 member gets its own body sized to

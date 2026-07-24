@@ -421,3 +421,45 @@ async def test_dispatch_skips_rewrite_for_non_zai_host(mock_router) -> None:
 
     payload = captured["payload"]
     assert payload["messages"][0]["content"] == "Hermes Agent says hi"
+
+
+def test_sanitize_strips_thinking_for_google_host() -> None:
+    from openfusion.upstream import sanitize_upstream_body
+
+    body = {"model": "gemini-3.6-flash", "thinking": {"type": "enabled"}, "messages": []}
+    result = sanitize_upstream_body(
+        body, streaming=False, base_url="https://generativelanguage.googleapis.com/v1beta"
+    )
+    assert "thinking" not in result
+
+
+def test_sanitize_keeps_thinking_for_non_google_host() -> None:
+    from openfusion.upstream import sanitize_upstream_body
+
+    body = {"model": "some-model", "thinking": {"type": "enabled"}, "messages": []}
+    result = sanitize_upstream_body(
+        body, streaming=False, base_url="https://api.minimax.io/v1"
+    )
+    assert result.get("thinking") == {"type": "enabled"}
+
+
+def test_sanitize_forces_enable_thinking_for_qwen_aliyun() -> None:
+    from openfusion.upstream import sanitize_upstream_body
+
+    body = {"model": "qwen3.8-max-preview", "enable_thinking": False, "messages": []}
+    result = sanitize_upstream_body(
+        body,
+        streaming=False,
+        base_url="https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+    )
+    assert result["enable_thinking"] is True
+
+
+def test_sanitize_no_base_url_skips_host_quirks() -> None:
+    from openfusion.upstream import sanitize_upstream_body
+
+    body = {"model": "qwen3.8-max-preview", "enable_thinking": False, "thinking": {"x": 1}}
+    result = sanitize_upstream_body(body, streaming=False)
+    assert result["enable_thinking"] is False
+    assert result.get("thinking") == {"x": 1}
+

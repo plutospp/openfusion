@@ -70,6 +70,7 @@ export interface ProgressEvent {
   total?: number;
   completed?: number;
   ok?: boolean;
+  model?: string;
   panel_count?: number;
   failed_count?: number;
 }

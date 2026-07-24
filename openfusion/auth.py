@@ -848,7 +848,10 @@ def parse_commandcode_credentials(api_key_raw: str) -> str:
         creds = json.loads(api_key_raw)
     except (json.JSONDecodeError, ValueError) as exc:
         raise OAuthTransportError(
-            "invalid commandcode credentials: not valid JSON"
+            "invalid commandcode credentials: not valid JSON - the "
+            "${COMMANDCODE_CREDENTIALS} value must be a single JSON object "
+            '(e.g. {"apiKey": "..."}); check for stray characters appended '
+            "after the closing brace"
         ) from exc
 
     if not isinstance(creds, dict):
