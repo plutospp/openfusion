@@ -612,3 +612,22 @@ def test_truncate_messages_handles_content_list() -> None:
     )
     assert len(result) == 1
     assert "truncated" in result[0]["content"]
+
+
+def test_sanitize_uses_explicit_model_when_body_model_missing() -> None:
+    """Judge synthesis pops body['model'] before sanitizing; pass model explicitly."""
+    from openfusion.upstream import sanitize_upstream_body
+
+    body = {
+        "messages": [],
+        "thinking": {"type": "disabled"},
+        "enable_thinking": False,
+    }
+    result = sanitize_upstream_body(
+        body,
+        streaming=True,
+        base_url="https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+        model="qwen3.8-max-preview",
+    )
+    assert "thinking" not in result
+    assert result["enable_thinking"] is True

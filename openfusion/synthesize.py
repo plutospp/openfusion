@@ -252,7 +252,7 @@ async def synthesize(
     judge_body["stream"] = True
     if request_body.get("stream_options"):
         judge_body["stream_options"] = request_body["stream_options"]
-    judge_body = sanitize_upstream_body(judge_body, streaming=True)
+    judge_body = sanitize_upstream_body(judge_body, streaming=True, base_url=judge_member.base_url, model=judge_member.model)
     judge_body = CostPolicy(config.cost_controls).apply_token_limit(
         judge_body,
         RequestPhase.JUDGE,

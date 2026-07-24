@@ -704,7 +704,11 @@ def extract_response_usage(payload: dict[str, Any]) -> dict[str, float] | None:
 
 
 def sanitize_upstream_body(
-    body: dict[str, Any], *, streaming: bool, base_url: str | None = None
+    body: dict[str, Any],
+    *,
+    streaming: bool,
+    base_url: str | None = None,
+    model: str | None = None,
 ) -> dict[str, Any]:
     """Strip provider-quirk fields that cause strict upstream validators to reject requests.
 
@@ -725,7 +729,8 @@ def sanitize_upstream_body(
     ``body = sanitize_upstream_body(body, streaming=False, base_url=member.base_url)``.
 
     ``base_url`` is optional: judge/aggregator paths that don't target a specific
-    panel member pass ``None`` and skip the host-aware quirks.
+    panel member pass ``None`` and skip the host-aware quirks. Pass ``model`` when
+    the body has already had its model field removed (e.g. judge synthesis).
     """
     if not streaming:
         body.pop("stream_options", None)
@@ -737,7 +742,7 @@ def sanitize_upstream_body(
     if base_url:
         if any(_host_matches(base_url, h) for h in _GOOGLE_HOSTS):
             body.pop("thinking", None)
-        elif _is_qwen_aliyun_target(base_url, body.get("model")):
+        elif _is_qwen_aliyun_target(base_url, model or body.get("model")):
             body.pop("thinking", None)
             body["enable_thinking"] = True
     return body

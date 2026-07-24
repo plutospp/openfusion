@@ -146,7 +146,7 @@ async def _run_rung(
     body = CostPolicy(config.cost_controls).apply_token_limit(
         body, RequestPhase.PANEL, reject_over_limit=False
     )
-    body = sanitize_upstream_body(body, streaming=False)
+    body = sanitize_upstream_body(body, streaming=False, base_url=member.base_url, model=member.model)
 
     # Truncate the aggregate + proposal if their combined size would overflow
     # this member's input context. Reuse the longest-first-halving logic so a

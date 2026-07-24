@@ -75,6 +75,7 @@ _MODEL_CONTEXT_TOKENS: dict[str, int] = {
     # OpenRouter / generic proxies
     "claude": 200000,
     "gemini": 1048576,
+    "kimi": 128000,
 }
 
 
